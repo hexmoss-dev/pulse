@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.meridian_de.pulse</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Pulse</name>
+  <name xml:lang="uk">Pulse</name>
+  <summary>Play audio</summary>
+  <summary xml:lang="uk">Слухайте аудіо</summary>
+  <description>
+    <p>Pulse is the audio player of the Meridian desktop. Open audio files or folders, arrange a queue that persists across restarts, and listen with a live frequency spectrum above an interactive whole-track waveform seek bar.</p>
+    <p xml:lang="uk">Pulse — аудіопрогравач робочого столу Meridian. Відкривайте аудіофайли чи теки, формуйте чергу, що зберігається між запусками, та слухайте музику з живим спектром частот над інтерактивною хвильовою шкалою перемотування.</p>
+    <ul>
+      <li>Plays MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, and Matroska audio directly through PipeWire</li>
+      <li xml:lang="uk">Відтворює MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A та Matroska безпосередньо через PipeWire</li>
+      <li>Interactive whole-track waveform seek bar computed once in the background and cached on disk for instant reopening</li>
+      <li xml:lang="uk">Інтерактивна хвильова шкала перемотування всього треку, що обчислюється у фоні й кешується на диску для миттєвого повторного відкриття</li>
+      <li>Live GPU-rendered frequency spectrum above the waveform while playing, pausing cleanly when playback stops or the window is hidden</li>
+      <li xml:lang="uk">Спектр частот на GPU над хвильовою шкалою під час відтворення, який зупиняє малювання на паузі або коли вікно приховано</li>
+      <li>Queue ordering with drag-and-drop, shuffle, repeat modes, cover art and tag metadata, persistence across restarts, and MPRIS2 controls for the desktop shell and lock screen</li>
+      <li xml:lang="uk">Керування чергою з перетягуванням, перемішуванням, режимами повтору, обкладинками й тегами, збереженням між запусками та підтримкою MPRIS2 для оболонки й екрана блокування</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.meridian_de.pulse.desktop</launchable>
+  <url type="homepage">https://github.com/meridian-de/pulse</url>
+  <url type="bugtracker">https://github.com/meridian-de/pulse/issues</url>
+  <url type="vcs-browser">https://github.com/meridian-de/pulse</url>
+  <developer id="io.github.meridian_de">
+    <name>sachesi</name>
+    <name xml:lang="uk">sachesi</name>
+  </developer>
+  <branding>
+    <color type="primary" scheme_preference="light">#cde6ec</color>
+    <color type="primary" scheme_preference="dark">#1f4959</color>
+  </branding>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>pulse</binary>
+  </provides>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-13">
+      <description>
+        <p>First standalone release of Pulse for the Meridian desktop on meridian-toolkit 0.2.1 with PipeWire audio playback, cached whole-track waveform seeking, live GPU spectrum bars, persistent playback queue, cover art and tag reading, MPRIS2 controls, and English and Ukrainian localization.</p>
+        <p xml:lang="uk">Перший окремий випуск Pulse для робочого столу Meridian на базі meridian-toolkit 0.2.1 із відтворенням через PipeWire, кешованою хвильовою шкалою перемотування, живим спектром на GPU, збереженням черги, читанням тегів і обкладинок, керуванням через MPRIS2 та українською й англійською локалізацією.</p>
+      </description>
+    </release>
+  </releases>
+</component>
