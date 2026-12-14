@@ -14,6 +14,7 @@ action-add-files = Add Files…
 action-add-folder = Add Folder…
 action-clear-queue = Clear Queue
 action-toggle-queue = Queue
+action-show-queue = Show Queue
 action-track-actions = Track Actions
 action-play = Play
 action-pause = Pause

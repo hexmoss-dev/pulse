@@ -66,21 +66,26 @@ fn main() -> ExitCode {
         .size(900, 620)
         .min_size(360, 420)
         .about(about)
-        .on_arguments(|arguments| {
-            let paths: Vec<PathBuf> = arguments
-                .iter()
-                .filter_map(|arg| library::path_of(arg))
-                .collect();
-            if paths.is_empty() {
-                Vec::new()
-            } else {
-                vec![Message::OpenPaths {
-                    paths,
-                    replace: true,
-                }]
-            }
-        })
+        .on_open(open_targets)
         .run(|sender| Pulse::new(sender, default_state_file(), default_cache_dir()))
+}
+
+fn open_targets(targets: &[OpenTarget]) -> Vec<Message> {
+    let paths: Vec<PathBuf> = targets
+        .iter()
+        .filter_map(|target| match target {
+            OpenTarget::Path(path) => Some(path.clone()),
+            OpenTarget::Uri(_) => None,
+        })
+        .collect();
+    if paths.is_empty() {
+        Vec::new()
+    } else {
+        vec![Message::OpenPaths {
+            paths,
+            replace: true,
+        }]
+    }
 }
 
 #[derive(Clone)]
@@ -1018,6 +1023,7 @@ impl App for Pulse {
             .menu(self.menu())
             .shortcuts(Self::shortcuts())
             .info(ui::queue_panel(self))
+            .info_label(tr!("action-show-queue"))
             .info_width(QUEUE_PANEL_MIN, QUEUE_PANEL_MAX)
             .info_open(self.queue_open, Message::ToggleQueue)
             .over(lifted)

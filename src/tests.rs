@@ -1,6 +1,10 @@
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use meridian_toolkit::{WindowGeometry, WindowState, testing::AppDriver};
+use meridian_toolkit::{OpenTarget, WindowGeometry, WindowState, testing::AppDriver};
 
 use crate::{
     Message, Pulse, metadata::tests::test_wav_bytes, queue::RepeatMode, spectrum::FFT_SIZE,
@@ -212,6 +216,27 @@ fn scrub_and_state_persistence_restore_queue_across_restarts() {
     );
     assert!((restored.with(|p| p.volume) - 0.6).abs() < 1e-4);
     assert!(!restored.with(Pulse::is_playing));
+}
+
+#[test]
+fn open_targets_collects_local_paths_and_ignores_uris() {
+    let targets = [
+        OpenTarget::Uri("https://example.com/stream.ogg".to_owned()),
+        OpenTarget::Path(PathBuf::from("/tmp/track-1.flac")),
+        OpenTarget::Path(PathBuf::from("/tmp/track-2.mp3")),
+    ];
+    let messages = super::open_targets(&targets);
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        &messages[0],
+        Message::OpenPaths { paths, replace: true }
+            if paths == &[PathBuf::from("/tmp/track-1.flac"), PathBuf::from("/tmp/track-2.mp3")]
+    ));
+
+    assert!(
+        super::open_targets(&[OpenTarget::Uri("https://example.com/a.ogg".to_owned())]).is_empty()
+    );
+    assert!(super::open_targets(&[]).is_empty());
 }
 
 #[test]

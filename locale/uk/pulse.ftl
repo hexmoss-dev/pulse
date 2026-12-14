@@ -14,6 +14,7 @@ action-add-files = Додати файли…
 action-add-folder = Додати теку…
 action-clear-queue = Очистити чергу
 action-toggle-queue = Черга
+action-show-queue = Показати чергу
 action-track-actions = Дії з треком
 action-play = Відтворити
 action-pause = Пауза
