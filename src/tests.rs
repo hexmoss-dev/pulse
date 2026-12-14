@@ -261,3 +261,58 @@ fn clear_empty_queue_is_noop_and_volume_scrub_persists_only_on_release() {
         "releasing volume slider persists state"
     );
 }
+
+#[test]
+fn drop_hover_responsive_layout_and_mpris_position_update_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "sample.wav", 5);
+    let driver = new_driver(dir.path());
+
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state3.json"),
+        dir.path().join("cache3"),
+    );
+
+    // Drop hover toggles once and clears on drop.
+    assert!(meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::DropHover(true)
+    ));
+    assert_eq!(app.drop_state, crate::DropState::Hovering);
+    assert!(!meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::DropHover(true)
+    ));
+    assert!(meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::DropFiles(vec![track.clone()])
+    ));
+    assert_eq!(app.drop_state, crate::DropState::Idle);
+
+    // Responsive layout rebuilds only on tier / corner transitions.
+    assert!(meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::WindowChanged(WindowGeometry::new(380.0, 440.0))
+    ));
+    assert!(app.layout.compact_width);
+    assert!(app.layout.short_height);
+    assert!(!meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::WindowChanged(WindowGeometry::new(390.0, 460.0))
+    ));
+    assert!(meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::WindowChanged(WindowGeometry::new(900.0, 620.0))
+    ));
+    assert!(!app.layout.compact_width);
+    assert!(!app.layout.short_height);
+
+    // Seeking updates live MPRIS position without waiting for a metadata change.
+    app.apply(Message::CollectedPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    app.seek_to(Duration::from_secs(3));
+    assert_eq!(app.mpris.position_us(), 3_000_000);
+}

@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -72,7 +72,6 @@ pub struct MprisState {
     pub album: Option<String>,
     pub cover_path: Option<PathBuf>,
     pub duration: Duration,
-    pub position: Duration,
     pub effective_volume: f32,
     pub shuffle: bool,
     pub repeat: RepeatMode,
@@ -90,7 +89,6 @@ impl Default for MprisState {
             album: None,
             cover_path: None,
             duration: Duration::ZERO,
-            position: Duration::ZERO,
             effective_volume: 1.0,
             shuffle: false,
             repeat: RepeatMode::Off,
@@ -155,6 +153,7 @@ impl MprisState {
 
 struct SharedMpris {
     state: Mutex<MprisState>,
+    position_us: AtomicU64,
     on_command: Box<dyn Fn(MprisCommand) + Send + Sync>,
     seeked_us: Mutex<Option<i64>>,
 }
@@ -184,6 +183,7 @@ impl MprisService {
     pub fn start(on_command: impl Fn(MprisCommand) + Send + Sync + 'static) -> Self {
         let shared = Arc::new(SharedMpris {
             state: Mutex::new(MprisState::default()),
+            position_us: AtomicU64::new(0),
             on_command: Box::new(on_command),
             seeked_us: Mutex::new(None),
         });
@@ -202,6 +202,7 @@ impl MprisService {
     pub fn disabled() -> Self {
         let shared = Arc::new(SharedMpris {
             state: Mutex::new(MprisState::default()),
+            position_us: AtomicU64::new(0),
             on_command: Box::new(|_| {}),
             seeked_us: Mutex::new(None),
         });
@@ -229,8 +230,22 @@ impl MprisService {
         let _ = self.wake.try_send(());
     }
 
+    /// Updates the live playback position exposed via MPRIS `Position`
+    /// without waking the D-Bus signal loop (`emits_changed_signal = "false"`).
+    pub fn set_position(&self, position: Duration) {
+        let us = u64::try_from(position.as_micros()).unwrap_or(u64::MAX);
+        self.shared.position_us.store(us, Ordering::Release);
+    }
+
+    /// Reads the currently published playback position in microseconds.
+    #[cfg(test)]
+    pub fn position_us(&self) -> i64 {
+        i64::try_from(self.shared.position_us.load(Ordering::Acquire)).unwrap_or(i64::MAX)
+    }
+
     /// Emits the MPRIS `Seeked` signal for `position`.
     pub fn notify_seeked(&self, position: Duration) {
+        self.set_position(position);
         *self
             .shared
             .seeked_us
@@ -432,7 +447,7 @@ impl PlayerIface {
 
     #[zbus(property(emits_changed_signal = "false"))]
     fn position(&self) -> i64 {
-        duration_to_us(self.shared.snapshot().position)
+        i64::try_from(self.shared.position_us.load(Ordering::Acquire)).unwrap_or(i64::MAX)
     }
 
     #[zbus(property)]

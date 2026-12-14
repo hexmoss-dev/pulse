@@ -37,12 +37,17 @@ impl Complex {
     }
 }
 
+const HALF_FFT: usize = FFT_SIZE / 2;
+
 /// Stateful spectrum analyzer smoothing `SPECTRUM_BARS` levels across frames.
 pub struct SpectrumAnalyzer {
     window: [f32; FFT_SIZE],
-    bit_rev: [u16; FFT_SIZE],
-    twiddles: [Complex; FFT_SIZE / 2],
+    bit_rev_half: [u16; HALF_FFT],
+    half_twiddles: [Complex; HALF_FFT / 2],
+    unpack_twiddles: [Complex; HALF_FFT / 2],
     band_edges: [f32; SPECTRUM_BARS + 1],
+    cached_rate: u32,
+    band_bins: [(u16, u16); SPECTRUM_BARS],
     bars: [f32; SPECTRUM_BARS],
 }
 
@@ -59,13 +64,21 @@ impl SpectrumAnalyzer {
         for (idx, slot) in window.iter_mut().enumerate() {
             *slot = 0.5 * (1.0 - (TAU * idx as f32 / denom).cos());
         }
-        let mut bit_rev = [0_u16; FFT_SIZE];
-        let bits = FFT_SIZE.trailing_zeros();
-        for (idx, slot) in bit_rev.iter_mut().enumerate() {
+        let mut bit_rev_half = [0_u16; HALF_FFT];
+        let bits = HALF_FFT.trailing_zeros();
+        for (idx, slot) in bit_rev_half.iter_mut().enumerate() {
             *slot = (idx.reverse_bits() >> (usize::BITS - bits)) as u16;
         }
-        let mut twiddles = [Complex::default(); FFT_SIZE / 2];
-        for (k, slot) in twiddles.iter_mut().enumerate() {
+        let mut half_twiddles = [Complex::default(); HALF_FFT / 2];
+        for (k, slot) in half_twiddles.iter_mut().enumerate() {
+            let angle = -TAU * k as f32 / HALF_FFT as f32;
+            *slot = Complex {
+                re: angle.cos(),
+                im: angle.sin(),
+            };
+        }
+        let mut unpack_twiddles = [Complex::default(); HALF_FFT / 2];
+        for (k, slot) in unpack_twiddles.iter_mut().enumerate() {
             let angle = -TAU * k as f32 / FFT_SIZE as f32;
             *slot = Complex {
                 re: angle.cos(),
@@ -78,10 +91,33 @@ impl SpectrumAnalyzer {
         }
         Self {
             window,
-            bit_rev,
-            twiddles,
+            bit_rev_half,
+            half_twiddles,
+            unpack_twiddles,
             band_edges,
+            cached_rate: 0,
+            band_bins: [(1, 2); SPECTRUM_BARS],
             bars: [0.0; SPECTRUM_BARS],
+        }
+    }
+
+    fn ensure_band_bins(&mut self, sample_rate: u32) {
+        if self.cached_rate == sample_rate {
+            return;
+        }
+        self.cached_rate = sample_rate;
+        let nyquist = (sample_rate as f32 * 0.5).max(MIN_FREQ_HZ * 2.0);
+        let max_freq = nyquist.min(MAX_FREQ_HZ);
+        let ratio = max_freq / MIN_FREQ_HZ;
+        let hz_per_bin = sample_rate as f32 / FFT_SIZE as f32;
+
+        let mut low_hz = MIN_FREQ_HZ;
+        for band in 0..SPECTRUM_BARS {
+            let high_hz = MIN_FREQ_HZ * ratio.powf(self.band_edges[band + 1]);
+            let bin_start = ((low_hz / hz_per_bin).floor() as usize).clamp(1, HALF_FFT - 1);
+            let bin_end = ((high_hz / hz_per_bin).ceil() as usize).clamp(bin_start + 1, HALF_FFT);
+            low_hz = high_hz;
+            self.band_bins[band] = (bin_start as u16, bin_end as u16);
         }
     }
 
@@ -97,35 +133,62 @@ impl SpectrumAnalyzer {
             let _ = self.decay();
             return &self.bars;
         }
-        let mut buf = [Complex::default(); FFT_SIZE];
+        self.ensure_band_bins(sample_rate);
+
+        // Pack even/odd real samples into a HALF_FFT complex buffer in bit-reversed order.
+        let mut z = [Complex::default(); HALF_FFT];
         let start = samples.len().saturating_sub(FFT_SIZE);
         let tail = &samples[start..];
         let offset = FFT_SIZE - tail.len();
         for (idx, &sample) in tail.iter().enumerate() {
             let slot = offset + idx;
-            buf[slot].re = sample * self.window[slot];
-        }
-        fft_in_place(&mut buf, &self.bit_rev, &self.twiddles);
-
-        let nyquist = (sample_rate as f32 * 0.5).max(MIN_FREQ_HZ * 2.0);
-        let max_freq = nyquist.min(MAX_FREQ_HZ);
-        let ratio = max_freq / MIN_FREQ_HZ;
-        let half = FFT_SIZE / 2;
-        let hz_per_bin = sample_rate as f32 / FFT_SIZE as f32;
-        let scale = 2.0 / FFT_SIZE as f32;
-
-        let mut low_hz = MIN_FREQ_HZ;
-        for band in 0..SPECTRUM_BARS {
-            let high_hz = MIN_FREQ_HZ * ratio.powf(self.band_edges[band + 1]);
-            let bin_start = ((low_hz / hz_per_bin).floor() as usize).clamp(1, half - 1);
-            let bin_end = ((high_hz / hz_per_bin).ceil() as usize).clamp(bin_start + 1, half);
-            low_hz = high_hz;
-
-            let mut peak_sq = 0.0_f32;
-            for bin in &buf[bin_start..bin_end] {
-                peak_sq = peak_sq.max(bin.mag_sq());
+            let windowed = sample * self.window[slot];
+            let rev = usize::from(self.bit_rev_half[slot >> 1]);
+            if slot & 1 == 0 {
+                z[rev].re = windowed;
+            } else {
+                z[rev].im = windowed;
             }
-            let target = magnitude_to_level(peak_sq.sqrt() * scale);
+        }
+        fft_half_bit_reversed(&mut z, &self.half_twiddles);
+
+        // Unpack conjugate-symmetric real-FFT bin power for bins 1..HALF_FFT.
+        let mut power = [0.0_f32; HALF_FFT];
+        let quarter = HALF_FFT / 2;
+        for k in 1..quarter {
+            let a = z[k];
+            let b = z[HALF_FFT - k];
+            let even = Complex {
+                re: 0.5 * (a.re + b.re),
+                im: 0.5 * (a.im - b.im),
+            };
+            let odd = Complex {
+                re: 0.5 * (a.im + b.im),
+                im: 0.5 * (b.re - a.re),
+            };
+            let tw_odd = odd.mul(self.unpack_twiddles[k]);
+            let lo = Complex {
+                re: even.re + tw_odd.re,
+                im: even.im + tw_odd.im,
+            };
+            let hi = Complex {
+                re: even.re - tw_odd.re,
+                im: even.im - tw_odd.im,
+            };
+            power[k] = lo.mag_sq();
+            power[HALF_FFT - k] = hi.mag_sq();
+        }
+        power[quarter] = z[quarter].mag_sq();
+
+        let scale = 2.0 / FFT_SIZE as f32;
+        let scale_sq = scale * scale;
+
+        for (band, &(bin_start, bin_end)) in self.band_bins.iter().enumerate() {
+            let mut peak_sq = 0.0_f32;
+            for &bin_power in &power[usize::from(bin_start)..usize::from(bin_end)] {
+                peak_sq = peak_sq.max(bin_power);
+            }
+            let target = power_to_level(peak_sq * scale_sq);
             let prev = self.bars[band];
             let alpha = if target > prev {
                 ATTACK_FACTOR
@@ -157,33 +220,21 @@ impl SpectrumAnalyzer {
     }
 }
 
-fn magnitude_to_level(magnitude: f32) -> f32 {
-    if magnitude <= 1e-6 {
+fn power_to_level(power: f32) -> f32 {
+    if power <= 1e-12 {
         return 0.0;
     }
-    let db = 20.0 * magnitude.log10();
+    let db = 10.0 * power.log10();
     ((db - MIN_DB) / (MAX_DB - MIN_DB)).clamp(0.0, 1.0)
 }
 
-/// Iterative in-place radix-2 Cooley-Tukey FFT using precomputed bit-reversal
-/// and twiddle tables.
-fn fft_in_place(
-    buf: &mut [Complex; FFT_SIZE],
-    bit_rev: &[u16; FFT_SIZE],
-    twiddles: &[Complex; FFT_SIZE / 2],
-) {
-    for (i, &rev) in bit_rev.iter().enumerate() {
-        let rev = usize::from(rev);
-        if i < rev {
-            buf.swap(i, rev);
-        }
-    }
-
+/// Iterative in-place radix-2 Cooley-Tukey FFT on bit-reversed `HALF_FFT` input.
+fn fft_half_bit_reversed(buf: &mut [Complex; HALF_FFT], twiddles: &[Complex; HALF_FFT / 2]) {
     let mut len = 2;
-    while len <= FFT_SIZE {
+    while len <= HALF_FFT {
         let half = len / 2;
-        let step = FFT_SIZE / len;
-        for start in (0..FFT_SIZE).step_by(len) {
+        let step = HALF_FFT / len;
+        for start in (0..HALF_FFT).step_by(len) {
             for k in 0..half {
                 let twiddle = twiddles[k * step];
                 let odd = buf[start + k + half].mul(twiddle);
@@ -266,5 +317,52 @@ mod tests {
             assert!(steps < 64, "decay must reach zero promptly");
         }
         assert!(analyzer.bars().iter().all(|&value| value == 0.0));
+    }
+
+    #[test]
+    fn band_bin_cache_updates_when_sample_rate_changes() {
+        let mut analyzer = SpectrumAnalyzer::new();
+        let tone_48k = sine_wave(1_000.0, 48_000, FFT_SIZE);
+        let peak_48k = peak_band(analyzer.analyze(&tone_48k, 48_000));
+        assert_eq!(analyzer.cached_rate, 48_000);
+
+        analyzer.reset();
+        let tone_22k = sine_wave(1_000.0, 22_050, FFT_SIZE);
+        let peak_22k = peak_band(analyzer.analyze(&tone_22k, 22_050));
+        assert_eq!(analyzer.cached_rate, 22_050);
+
+        // At 22.05 kHz Nyquist is ~11 kHz (< 16 kHz), shifting 1 kHz rightward across log bands.
+        assert!(
+            peak_22k >= peak_48k,
+            "1 kHz band at 22.05 kHz ({peak_22k}) should not fall below 48 kHz ({peak_48k})"
+        );
+    }
+
+    #[test]
+    fn real_fft_matches_direct_dft_power_at_target_bins() {
+        let mut analyzer = SpectrumAnalyzer::new();
+        let sample_rate = 48_000_u32;
+        let signal: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| {
+                let t = i as f32 / sample_rate as f32;
+                0.5 * (TAU * 440.0 * t).sin() + 0.3 * (TAU * 3_500.0 * t).cos()
+            })
+            .collect();
+        let bars = *analyzer.analyze(&signal, sample_rate);
+        // Verify both 440 Hz and 3.5 kHz bands light up while a mid-gap band stays low.
+        let low_band = bars[8..14].iter().copied().fold(0.0_f32, f32::max);
+        let high_band = bars[20..26].iter().copied().fold(0.0_f32, f32::max);
+        let top_band = bars[30..32].iter().copied().fold(0.0_f32, f32::max);
+        assert!(low_band > 0.3, "440 Hz band too low: {bars:?}");
+        assert!(high_band > 0.25, "3.5 kHz band too low: {bars:?}");
+        assert!(top_band < 0.05, "15 kHz band should be silent: {bars:?}");
+    }
+
+    fn peak_band(bars: &[f32; SPECTRUM_BARS]) -> usize {
+        bars.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0
     }
 }

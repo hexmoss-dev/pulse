@@ -83,13 +83,33 @@ impl EngineShared {
 
     fn push_mono(&self, interleaved: &[f32], channels: usize) {
         let channels = channels.max(1);
+        let total_frames = interleaved.len() / channels;
+        if total_frames == 0 {
+            return;
+        }
+        let skip_frames = total_frames.saturating_sub(PCM_TAP_CAPACITY);
+        let slice = &interleaved[skip_frames * channels..total_frames * channels];
+        let keep_frames = total_frames - skip_frames;
+
         let mut tap = self.pcm_tap.lock().unwrap_or_else(PoisonError::into_inner);
-        for frame in interleaved.chunks_exact(channels) {
-            let mono = frame.iter().copied().sum::<f32>() / channels as f32;
-            if tap.len() >= PCM_TAP_CAPACITY {
-                tap.pop_front();
+        let excess = (tap.len() + keep_frames).saturating_sub(PCM_TAP_CAPACITY);
+        if excess >= tap.len() {
+            tap.clear();
+        } else if excess > 0 {
+            tap.drain(..excess);
+        }
+
+        match channels {
+            1 => tap.extend(slice.iter().copied()),
+            2 => tap.extend(slice.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5)),
+            _ => {
+                let inv = 1.0 / channels as f32;
+                tap.extend(
+                    slice
+                        .chunks_exact(channels)
+                        .map(|f| f.iter().copied().sum::<f32>() * inv),
+                );
             }
-            tap.push_back(mono);
         }
     }
 

@@ -6,21 +6,27 @@ use std::time::Duration;
 use meridian_toolkit::{paint, prelude::*, style};
 
 use crate::{
-    Message, Pulse,
+    DropState, Message, Pulse, StageLayout,
     queue::{QueueItem, RepeatMode},
     tr,
     waveform::WAVEFORM_BINS,
 };
 
-const COVER_SIDE: f32 = 184.0;
-const COVER_RADIUS: f32 = 16.0;
+const COVER_SIDE_REGULAR: f32 = 184.0;
+const COVER_SIDE_SHORT: f32 = 112.0;
+const COVER_RADIUS_REGULAR: f32 = 16.0;
+const COVER_RADIUS_SHORT: f32 = 12.0;
 const STAGE_MAX_WIDTH: f32 = 480.0;
-const SPECTRUM_HEIGHT: f32 = 40.0;
-const WAVEFORM_HEIGHT: f32 = 50.0;
+const SPECTRUM_HEIGHT_REGULAR: f32 = 40.0;
+const SPECTRUM_HEIGHT_SHORT: f32 = 32.0;
+const WAVEFORM_HEIGHT_REGULAR: f32 = 50.0;
+const WAVEFORM_HEIGHT_SHORT: f32 = 42.0;
 const VOLUME_MAX_WIDTH: f32 = 260.0;
-const VOLUME_SLIDER_MIN_WIDTH: f32 = 180.0;
+const VOLUME_SLIDER_MIN_REGULAR: f32 = 180.0;
+const VOLUME_SLIDER_MIN_COMPACT: f32 = 120.0;
 const PANEL_PADDING: f32 = 14.0;
 const PLACEHOLDER_BAR_LEVEL: f32 = 0.14;
+const DROP_INSET: f32 = 8.0;
 
 /// Builds the main page view (either the empty state or the active player stage).
 pub fn page_content(pulse: &Pulse) -> View<Message> {
@@ -28,12 +34,28 @@ pub fn page_content(pulse: &Pulse) -> View<Message> {
         Some(track) => active_stage(pulse, track),
         None => empty_view(),
     };
-    overlay([body])
+    let mut layers = vec![body];
+    if pulse.drop_state == DropState::Hovering {
+        layers.push(drop_halo(pulse.layout));
+    }
+    overlay(layers)
         .expand()
-        .drop_background(paint::ACCENT_SOFT)
-        .drop_border(2.0, paint::ACCENT)
-        .on_drop(dropped)
+        .on_drop(|event| Some(dropped(event)))
         .into()
+}
+
+fn drop_halo(layout: StageLayout) -> View<Message> {
+    let halo = empty()
+        .expand()
+        .margin(Insets::all(DROP_INSET))
+        .background(paint::ACCENT_SOFT)
+        .border(2.0, paint::ACCENT)
+        .fade_transition(Spring::QUICK);
+    if layout.flush_corners {
+        halo.radius(10.0)
+    } else {
+        halo.radius_within(style::WINDOW_RADIUS, DROP_INSET)
+    }
 }
 
 fn empty_view() -> View<Message> {
@@ -56,38 +78,47 @@ fn empty_view() -> View<Message> {
 }
 
 fn active_stage(pulse: &Pulse, track: &QueueItem) -> View<Message> {
+    let layout = pulse.layout;
+    let spacing = if layout.short_height { 8.0 } else { 12.0 };
+    let h_margin = if layout.compact_width { 14.0 } else { 24.0 };
+    let v_margin = if layout.short_height { 8.0 } else { 12.0 };
     let stage = col![
-        cover_card(pulse),
+        cover_card(pulse, layout),
         track_headings(track),
-        audio_graph(pulse, track),
-        transport_bar(pulse),
-        volume_bar(pulse),
+        audio_graph(pulse, track, layout),
+        transport_bar(pulse, layout),
+        volume_bar(pulse, layout),
     ]
-    .spacing(12.0)
+    .spacing(spacing)
     .align(Align::Center, Align::Center)
     .expand_width()
     .max_width(STAGE_MAX_WIDTH)
-    .margin(Insets::xy(24.0, 12.0));
+    .margin(Insets::xy(h_margin, v_margin));
     let centered = col![stage].expand_width().align(Align::Fill, Align::Center);
     scroll(Axis::Down, centered).expand().into()
 }
 
-fn cover_card(pulse: &Pulse) -> View<Message> {
+fn cover_card(pulse: &Pulse, layout: StageLayout) -> View<Message> {
+    let (side, radius, icon_size) = if layout.short_height {
+        (COVER_SIDE_SHORT, COVER_RADIUS_SHORT, 44.0)
+    } else {
+        (COVER_SIDE_REGULAR, COVER_RADIUS_REGULAR, 64.0)
+    };
     let inner: View<Message> = match pulse.current_cover() {
         Some(cover) => fitted_picture_bytes(cover.bytes.clone())
-            .min_size(COVER_SIDE, COVER_SIDE)
-            .max_width(COVER_SIDE)
-            .max_height(COVER_SIDE),
-        None => icon("audio-x-generic-symbolic", 64.0)
+            .min_size(side, side)
+            .max_width(side)
+            .max_height(side),
+        None => icon("audio-x-generic-symbolic", icon_size)
             .opacity(0.45)
             .center()
             .into(),
     };
     overlay([inner])
-        .min_size(COVER_SIDE, COVER_SIDE)
-        .max_width(COVER_SIDE)
-        .max_height(COVER_SIDE)
-        .radius(COVER_RADIUS)
+        .min_size(side, side)
+        .max_width(side)
+        .max_height(side)
+        .radius(radius)
         .clip()
         .background(Paint::Foreground(0.06))
         .border(1.0, Paint::Foreground(style::LINE))
@@ -117,10 +148,20 @@ fn track_headings(track: &QueueItem) -> View<Message> {
     .into()
 }
 
-fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
+fn audio_graph(pulse: &Pulse, track: &QueueItem, layout: StageLayout) -> View<Message> {
     let duration = pulse.current_duration(track);
     let position = pulse.displayed_position(duration);
     let progress = progress_fraction(position, duration);
+    let spectrum_h = if layout.short_height {
+        SPECTRUM_HEIGHT_SHORT
+    } else {
+        SPECTRUM_HEIGHT_REGULAR
+    };
+    let waveform_h = if layout.short_height {
+        WAVEFORM_HEIGHT_SHORT
+    } else {
+        WAVEFORM_HEIGHT_REGULAR
+    };
 
     let spectrum = levels(&pulse.spectrum_handle)
         .spacing(2.0)
@@ -129,10 +170,15 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
         .peak_markers(true)
         .color(paint::ACCENT)
         .no_track()
-        .min_size(0.0, SPECTRUM_HEIGHT)
+        .min_size(0.0, spectrum_h)
         .accessible_name(tr!("spectrum-accessible-name"));
 
-    let waveform = waveform_seek_bar(pulse.current_waveform_bins(), progress, duration);
+    let waveform = waveform_seek_bar(
+        pulse.current_waveform_segments(),
+        progress,
+        duration,
+        waveform_h,
+    );
 
     let times = row![
         label(format_duration(position))
@@ -151,9 +197,47 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
         .into()
 }
 
-fn waveform_seek_bar(bins: Option<&[f32]>, progress: f32, duration: Duration) -> View<Message> {
+/// Precomputes normalized vertical bar segments for a track's waveform bins.
+pub fn waveform_segments(bins: &[f32]) -> Vec<Segment> {
+    let count = bins.len().max(1);
+    let mut segments = Vec::with_capacity(count * 2);
+    for idx in 0..count {
+        let level = bins
+            .get(idx)
+            .copied()
+            .unwrap_or(PLACEHOLDER_BAR_LEVEL)
+            .clamp(0.06, 1.0);
+        let x = (idx as f32 + 0.5) / count as f32;
+        let half = level * 0.44;
+        segments.push(Segment::Move(x, 0.5 - half));
+        segments.push(Segment::Line(x, 0.5 + half));
+    }
+    segments
+}
+
+/// Precomputes placeholder bar segments shown while a track's waveform decodes.
+pub fn placeholder_waveform_segments() -> Vec<Segment> {
+    let bins = [PLACEHOLDER_BAR_LEVEL; WAVEFORM_BINS];
+    waveform_segments(&bins)
+}
+
+fn waveform_seek_bar(
+    all_segments: &[Segment],
+    progress: f32,
+    duration: Duration,
+    height: f32,
+) -> View<Message> {
     let progress = progress.clamp(0.0, 1.0);
-    let (played_segments, unplayed_segments) = build_waveform_segments(bins, progress);
+    let count = (all_segments.len() / 2).max(1);
+    let count_f = count as f32;
+    let split_bars = if progress * count_f < 0.5 {
+        0
+    } else {
+        ((progress * count_f - 0.5).floor() as usize + 1).min(count)
+    };
+    let split = (split_bars * 2).min(all_segments.len());
+    let played_segments = all_segments[..split].to_vec();
+    let unplayed_segments = all_segments[split..].to_vec();
     let playhead = vec![Segment::Move(progress, 0.04), Segment::Line(progress, 0.96)];
 
     let layers = overlay![
@@ -161,7 +245,7 @@ fn waveform_seek_bar(bins: Option<&[f32]>, progress: f32, duration: Duration) ->
         path(played_segments, Trace::Line(2.5, paint::ACCENT)).expand(),
         path(playhead, Trace::Line(2.0, paint::ACCENT)).expand(),
     ]
-    .min_size(0.0, WAVEFORM_HEIGHT)
+    .min_size(0.0, height)
     .expand_width()
     .radius(8.0)
     .background(Paint::Foreground(0.04))
@@ -184,29 +268,7 @@ fn waveform_seek_bar(bins: Option<&[f32]>, progress: f32, duration: Duration) ->
         .into()
 }
 
-fn build_waveform_segments(bins: Option<&[f32]>, progress: f32) -> (Vec<Segment>, Vec<Segment>) {
-    let count = bins.map_or(WAVEFORM_BINS, <[f32]>::len).max(1);
-    let mut played = Vec::with_capacity(count * 2);
-    let mut unplayed = Vec::with_capacity(count * 2);
-    for idx in 0..count {
-        let level = bins
-            .and_then(|slice| slice.get(idx).copied())
-            .unwrap_or(PLACEHOLDER_BAR_LEVEL)
-            .clamp(0.06, 1.0);
-        let x = (idx as f32 + 0.5) / count as f32;
-        let half = level * 0.44;
-        let target = if x <= progress {
-            &mut played
-        } else {
-            &mut unplayed
-        };
-        target.push(Segment::Move(x, 0.5 - half));
-        target.push(Segment::Line(x, 0.5 + half));
-    }
-    (played, unplayed)
-}
-
-fn transport_bar(pulse: &Pulse) -> View<Message> {
+fn transport_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
     let shuffle_btn = {
         let btn = icon_button("media-playlist-shuffle-symbolic", tr!("action-shuffle"))
             .on_press(Message::ToggleShuffle);
@@ -240,7 +302,7 @@ fn transport_bar(pulse: &Pulse) -> View<Message> {
     let repeat_btn = repeat_button(pulse.queue.repeat());
 
     row![shuffle_btn, prev_btn, play_btn, next_btn, repeat_btn]
-        .spacing(12.0)
+        .spacing(if layout.compact_width { 8.0 } else { 12.0 })
         .align(Align::Center, Align::Center)
         .into()
 }
@@ -271,7 +333,7 @@ fn repeat_button(mode: RepeatMode) -> View<Message> {
     }
 }
 
-fn volume_bar(pulse: &Pulse) -> View<Message> {
+fn volume_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
     let effective = if pulse.muted { 0.0 } else { pulse.volume };
     let (vol_icon, mute_label) = if pulse.muted || pulse.volume <= 0.001 {
         ("audio-volume-muted-symbolic", tr!("action-unmute"))
@@ -282,17 +344,22 @@ fn volume_bar(pulse: &Pulse) -> View<Message> {
     } else {
         ("audio-volume-high-symbolic", tr!("action-mute"))
     };
+    let (slider_min, bar_min) = if layout.compact_width {
+        (VOLUME_SLIDER_MIN_COMPACT, 180.0)
+    } else {
+        (VOLUME_SLIDER_MIN_REGULAR, VOLUME_MAX_WIDTH)
+    };
     row![
         icon_button(vol_icon, mute_label)
             .flat()
             .on_press(Message::ToggleMute),
         slider(effective, Message::ScrubVolume)
-            .min_size(VOLUME_SLIDER_MIN_WIDTH, 0.0)
+            .min_size(slider_min, 0.0)
             .expand_width()
             .accessible_name(tr!("volume-accessible-name")),
     ]
     .spacing(8.0)
-    .min_size(VOLUME_MAX_WIDTH, 0.0)
+    .min_size(bar_min, 0.0)
     .max_width(VOLUME_MAX_WIDTH)
     .align(Align::Center, Align::Center)
     .into()
@@ -448,18 +515,16 @@ fn progress_fraction(position: Duration, duration: Duration) -> f32 {
     (position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
 }
 
-fn dropped(event: DropEvent) -> Option<Message> {
+fn dropped(event: DropEvent) -> Message {
     match event.phase {
+        DropPhase::Over => Message::DropHover(true),
         DropPhase::Dropped(DropData::Files(uris)) => {
             let paths = uris
                 .iter()
                 .filter_map(|uri| crate::library::path_of(uri))
                 .collect();
-            Some(Message::OpenPaths {
-                paths,
-                replace: false,
-            })
+            Message::DropFiles(paths)
         }
-        _ => None,
+        DropPhase::Left | DropPhase::Dropped(_) => Message::DropHover(false),
     }
 }

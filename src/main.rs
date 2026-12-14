@@ -12,7 +12,17 @@ mod spectrum;
 mod ui;
 mod waveform;
 
-use std::{cell::Cell, collections::HashMap, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    path::PathBuf,
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use meridian_toolkit::{files, prelude::*};
 
@@ -32,6 +42,37 @@ const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 const VOLUME_STEP: f32 = 0.05;
 const QUEUE_PANEL_MIN: f32 = 280.0;
 const QUEUE_PANEL_MAX: f32 = 380.0;
+const COMPACT_WIDTH_MAX: f32 = 430.0;
+const SHORT_HEIGHT_MAX: f32 = 520.0;
+const META_BATCH_SIZE: usize = 16;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DropState {
+    #[default]
+    Idle,
+    Hovering,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageLayout {
+    pub compact_width: bool,
+    pub short_height: bool,
+    pub flush_corners: bool,
+}
+
+impl StageLayout {
+    pub fn from_geometry(geometry: &WindowGeometry) -> Self {
+        Self {
+            compact_width: geometry.width.is_finite()
+                && geometry.width > 0.0
+                && geometry.width < COMPACT_WIDTH_MAX,
+            short_height: geometry.height.is_finite()
+                && geometry.height > 0.0
+                && geometry.height < SHORT_HEIGHT_MAX,
+            flush_corners: geometry.state.fullscreen || geometry.state.maximized,
+        }
+    }
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -108,15 +149,13 @@ pub enum Message {
         replace: bool,
         result: Result<Vec<PathBuf>, String>,
     },
-    MetaLoaded {
-        id: u64,
-        path: PathBuf,
-        meta: TrackMeta,
-    },
+    MetaBatch(Vec<(u64, PathBuf, TrackMeta)>),
     WaveformReady {
         path: PathBuf,
         waveform: Waveform,
     },
+    DropHover(bool),
+    DropFiles(Vec<PathBuf>),
     Engine(EngineEvent),
     Mpris(MprisCommand),
     TogglePlayPause,
@@ -157,15 +196,21 @@ pub struct Pulse {
     pcm_scratch: Vec<f32>,
     covers: HashMap<PathBuf, CoverArt>,
     waveforms: HashMap<PathBuf, Waveform>,
+    waveform_segments: HashMap<PathBuf, Vec<Segment>>,
+    placeholder_segments: Vec<Segment>,
     waveform_task: Option<Task>,
+    meta_cancel: Arc<AtomicBool>,
     choosing: Option<Task>,
     pub(crate) reorder: Reorder<u64>,
     pub(crate) queue_open: bool,
     pub(crate) volume: f32,
     pub(crate) muted: bool,
+    pub(crate) drop_state: DropState,
+    pub(crate) layout: StageLayout,
     status: PlaybackStatus,
     scrubbing: Option<f32>,
     displayed_second: u64,
+    prev_restart_ready: bool,
     last_position: Duration,
     suspended: Cell<bool>,
 }
@@ -218,15 +263,21 @@ impl Pulse {
             pcm_scratch: Vec::with_capacity(2048),
             covers: HashMap::new(),
             waveforms: HashMap::new(),
+            waveform_segments: HashMap::new(),
+            placeholder_segments: ui::placeholder_waveform_segments(),
             waveform_task: None,
+            meta_cancel: Arc::new(AtomicBool::new(false)),
             choosing: None,
             reorder: Reorder::new(),
             queue_open: false,
             volume: 1.0,
             muted: false,
+            drop_state: DropState::Idle,
+            layout: StageLayout::default(),
             status: PlaybackStatus::Stopped,
             scrubbing: None,
             displayed_second: 0,
+            prev_restart_ready: false,
             last_position: Duration::ZERO,
             suspended: Cell::new(false),
         };
@@ -243,9 +294,17 @@ impl Pulse {
         self.covers.get(path)
     }
 
+    #[cfg(test)]
     pub(crate) fn current_waveform_bins(&self) -> Option<&[f32]> {
         let path = &self.queue.current()?.path;
         self.waveforms.get(path).map(|wf| wf.bins.as_slice())
+    }
+
+    pub(crate) fn current_waveform_segments(&self) -> &[Segment] {
+        self.queue
+            .current()
+            .and_then(|track| self.waveform_segments.get(&track.path))
+            .map_or(&self.placeholder_segments, Vec::as_slice)
     }
 
     pub(crate) fn current_duration(&self, track: &QueueItem) -> Duration {
@@ -298,9 +357,8 @@ impl Pulse {
             .iter()
             .map(|item| (item.id, item.path.clone()))
             .collect();
-        for (id, path) in ids {
-            self.spawn_meta_read(id, path);
-        }
+        let priority_id = self.queue.current().map(|item| item.id);
+        self.spawn_meta_batch(ids, priority_id);
         let resume = Duration::from_millis(saved.position_ms);
         self.load_current(resume, false);
     }
@@ -318,6 +376,7 @@ impl Pulse {
         let cover_path = current
             .and_then(|item| self.covers.get(&item.path))
             .and_then(|cover| cover.cached_path.clone());
+        self.mpris.set_position(self.current_position());
         let state = MprisState {
             status: self.status,
             track_id: current.map_or(0, |item| item.id),
@@ -326,7 +385,6 @@ impl Pulse {
             album: current.and_then(|item| item.album.clone()),
             cover_path,
             duration,
-            position: self.current_position(),
             effective_volume: if self.muted { 0.0 } else { self.volume },
             shuffle: self.queue.shuffle(),
             repeat: self.queue.repeat(),
@@ -344,6 +402,7 @@ impl Pulse {
         self.scrubbing = None;
         self.last_position = start_position;
         self.displayed_second = start_position.as_secs();
+        self.prev_restart_ready = start_position > RESTART_THRESHOLD;
         self.status = if autoplay {
             PlaybackStatus::Playing
         } else {
@@ -362,20 +421,61 @@ impl Pulse {
         self.scrubbing = None;
         self.last_position = Duration::ZERO;
         self.displayed_second = 0;
+        self.prev_restart_ready = false;
         self.engine.stop();
         self.park_spectrum_immediately();
         self.sync_mpris();
         self.persist_state();
     }
 
-    fn spawn_meta_read(&self, id: u64, path: PathBuf) {
+    fn cancel_meta_reads(&mut self) {
+        self.meta_cancel.store(true, Ordering::Release);
+        self.meta_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    fn spawn_meta_batch(&self, mut items: Vec<(u64, PathBuf)>, priority_id: Option<u64>) {
+        if items.is_empty() {
+            return;
+        }
+        if let Some(pid) = priority_id
+            && let Some(pos) = items.iter().position(|(id, _)| *id == pid)
+            && pos > 0
+        {
+            let first = items.remove(pos);
+            items.insert(0, first);
+        }
         let cache = self.cache_dir.clone();
-        self.sender
-            .spawn_blocking(move || {
+        let cancel = Arc::clone(&self.meta_cancel);
+        let remote = self.sender.remote();
+        meridian_loop::spawn_off_thread(move || {
+            let mut iter = items.into_iter();
+            if let Some((id, path)) = iter.next() {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 let meta = metadata::read_track_meta(&path, Some(&cache));
-                Message::MetaLoaded { id, path, meta }
-            })
-            .detach();
+                if !remote.send(Message::MetaBatch(vec![(id, path, meta)])) {
+                    return;
+                }
+            }
+            let mut chunk = Vec::with_capacity(META_BATCH_SIZE);
+            for (id, path) in iter {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let meta = metadata::read_track_meta(&path, Some(&cache));
+                chunk.push((id, path, meta));
+                if chunk.len() >= META_BATCH_SIZE {
+                    let batch = std::mem::replace(&mut chunk, Vec::with_capacity(META_BATCH_SIZE));
+                    if !remote.send(Message::MetaBatch(batch)) {
+                        return;
+                    }
+                }
+            }
+            if !chunk.is_empty() && !cancel.load(Ordering::Acquire) {
+                let _ = remote.send(Message::MetaBatch(chunk));
+            }
+        });
     }
 
     fn ensure_waveform(&mut self, path: PathBuf) {
@@ -411,6 +511,8 @@ impl Pulse {
         self.covers
             .retain(|path, _| queued.contains(path.as_path()));
         self.waveforms
+            .retain(|path, _| queued.contains(path.as_path()));
+        self.waveform_segments
             .retain(|path, _| queued.contains(path.as_path()));
     }
 
@@ -451,6 +553,12 @@ impl Pulse {
 
             let pos = self.engine.position();
             self.last_position = pos;
+            self.mpris.set_position(pos);
+            let restart_ready = pos > RESTART_THRESHOLD;
+            if restart_ready != self.prev_restart_ready {
+                self.prev_restart_ready = restart_ready;
+                self.sync_mpris();
+            }
             let secs = pos.as_secs();
             if secs != self.displayed_second {
                 self.displayed_second = secs;
@@ -502,14 +610,40 @@ impl Pulse {
                     }
                 }
             }
-            Message::MetaLoaded { id, path, meta } => self.apply_meta(id, path, meta),
+            Message::MetaBatch(batch) => return self.apply_meta_batch(batch),
             Message::WaveformReady { path, waveform } => {
                 if !waveform.duration.is_zero() {
                     self.queue
                         .update_duration_for_path(&path, waveform.duration);
                 }
+                let segments = ui::waveform_segments(&waveform.bins);
+                self.waveform_segments.insert(path.clone(), segments);
                 self.waveforms.insert(path, waveform);
                 self.sync_mpris();
+            }
+            Message::DropHover(hovered) => {
+                let next = if hovered {
+                    DropState::Hovering
+                } else {
+                    DropState::Idle
+                };
+                if self.drop_state == next {
+                    return false;
+                }
+                self.drop_state = next;
+            }
+            Message::DropFiles(paths) => {
+                let had_hover = self.drop_state == DropState::Hovering;
+                self.drop_state = DropState::Idle;
+                if !paths.is_empty() {
+                    self.sender
+                        .spawn_blocking(move || Message::CollectedPaths {
+                            paths: library::collect_audio_paths(&paths),
+                            replace: false,
+                        })
+                        .detach();
+                }
+                return had_hover;
             }
             Message::Engine(event) => return self.apply_engine_event(event),
             Message::Mpris(cmd) => return self.apply_mpris_command(cmd),
@@ -566,6 +700,7 @@ impl Pulse {
                 if self.queue.is_empty() {
                     return false;
                 }
+                self.cancel_meta_reads();
                 self.queue.clear();
                 self.retain_cached_for_queue();
                 self.stop_playback();
@@ -576,6 +711,11 @@ impl Pulse {
                 let was = self.suspended.replace(geometry.state.suspended);
                 if was != geometry.state.suspended {
                     self.update_spectrum_driver();
+                }
+                let next_layout = StageLayout::from_geometry(&geometry);
+                if next_layout != self.layout {
+                    self.layout = next_layout;
+                    return true;
                 }
                 return false;
             }
@@ -596,6 +736,7 @@ impl Pulse {
         }
         let was_empty = self.queue.is_empty();
         let added = if replace {
+            self.cancel_meta_reads();
             let added = self.queue.replace(paths, 0);
             self.retain_cached_for_queue();
             added
@@ -609,9 +750,8 @@ impl Pulse {
             .filter(|item| added.contains(&item.id))
             .map(|item| (item.id, item.path.clone()))
             .collect();
-        for (id, path) in to_read {
-            self.spawn_meta_read(id, path);
-        }
+        let priority_id = self.queue.current().map(|item| item.id);
+        self.spawn_meta_batch(to_read, priority_id);
         if replace || was_empty {
             self.load_current(Duration::ZERO, true);
         } else {
@@ -634,13 +774,23 @@ impl Pulse {
         }));
     }
 
-    fn apply_meta(&mut self, id: u64, path: PathBuf, meta: TrackMeta) {
-        self.queue
-            .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
-        if let Some(cover) = meta.cover {
-            self.covers.insert(path, cover);
+    fn apply_meta_batch(&mut self, batch: Vec<(u64, PathBuf, TrackMeta)>) -> bool {
+        let current_id = self.queue.current().map(|item| item.id);
+        let mut current_touched = false;
+        for (id, path, meta) in batch {
+            if current_id == Some(id) {
+                current_touched = true;
+            }
+            self.queue
+                .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
+            if let Some(cover) = meta.cover {
+                self.covers.insert(path, cover);
+            }
         }
-        self.sync_mpris();
+        if current_touched {
+            self.sync_mpris();
+        }
+        current_touched || self.queue_open
     }
 
     fn apply_engine_event(&mut self, event: EngineEvent) -> bool {
@@ -903,6 +1053,7 @@ impl Pulse {
         };
         self.last_position = clamped;
         self.displayed_second = clamped.as_secs();
+        self.prev_restart_ready = clamped > RESTART_THRESHOLD;
         self.engine.seek(clamped);
         self.mpris.notify_seeked(clamped);
         self.sync_mpris();

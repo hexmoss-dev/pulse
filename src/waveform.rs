@@ -78,11 +78,11 @@ pub fn compute_waveform(path: &Path) -> Result<Waveform, DecodeError> {
     let container_duration = audio.duration();
 
     let mut pcm = Vec::with_capacity(8192);
-    let mut blocks = Vec::new();
-    let mut total_frames: u64 = 0;
-    let mut acc_sq: f64 = 0.0;
-    let mut acc_peak: f32 = 0.0;
-    let mut acc_frames: usize = 0;
+    let est_blocks = container_duration.map_or(0, |dur| {
+        ((dur.as_secs_f64() * f64::from(sample_rate)) as usize / BLOCK_FRAMES).min(262_144)
+    });
+    let mut blocks = Vec::with_capacity(est_blocks);
+    let mut accum = BlockAccum::default();
 
     loop {
         pcm.clear();
@@ -95,26 +95,12 @@ pub fn compute_waveform(path: &Path) -> Result<Waveform, DecodeError> {
             Err(err) => return Err(err),
         }
         let channels = audio.channels().max(1);
-        for frame in pcm.chunks_exact(channels) {
-            let mono = frame.iter().copied().sum::<f32>() / channels as f32;
-            let abs = mono.abs();
-            acc_sq += f64::from(mono * mono);
-            acc_peak = acc_peak.max(abs);
-            acc_frames += 1;
-            total_frames += 1;
-            if acc_frames >= BLOCK_FRAMES {
-                blocks.push(block_level(acc_sq, acc_peak, acc_frames));
-                acc_sq = 0.0;
-                acc_peak = 0.0;
-                acc_frames = 0;
-            }
-        }
+        accum.absorb_interleaved(&pcm, channels, &mut blocks);
     }
-    if acc_frames > 0 {
-        blocks.push(block_level(acc_sq, acc_peak, acc_frames));
-    }
+    accum.flush(&mut blocks);
 
-    let decoded_duration = Duration::from_secs_f64(total_frames as f64 / f64::from(sample_rate));
+    let decoded_duration =
+        Duration::from_secs_f64(accum.total_frames as f64 / f64::from(sample_rate));
     let duration = container_duration
         .filter(|dur| !dur.is_zero())
         .unwrap_or(decoded_duration);
@@ -122,8 +108,64 @@ pub fn compute_waveform(path: &Path) -> Result<Waveform, DecodeError> {
     Ok(Waveform { bins, duration })
 }
 
-fn block_level(sum_sq: f64, peak: f32, frames: usize) -> f32 {
-    let rms = (sum_sq / frames.max(1) as f64).sqrt() as f32;
+#[derive(Default)]
+struct BlockAccum {
+    total_frames: u64,
+    sum_sq: f32,
+    peak: f32,
+    frames: usize,
+}
+
+impl BlockAccum {
+    fn absorb_interleaved(&mut self, pcm: &[f32], channels: usize, blocks: &mut Vec<f32>) {
+        match channels {
+            1 => {
+                for &sample in pcm {
+                    self.push_mono(sample, blocks);
+                }
+            }
+            2 => {
+                for frame in pcm.chunks_exact(2) {
+                    self.push_mono((frame[0] + frame[1]) * 0.5, blocks);
+                }
+            }
+            _ => {
+                let inv = 1.0 / channels as f32;
+                for frame in pcm.chunks_exact(channels) {
+                    let mono = frame.iter().copied().sum::<f32>() * inv;
+                    self.push_mono(mono, blocks);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn push_mono(&mut self, mono: f32, blocks: &mut Vec<f32>) {
+        let abs = mono.abs();
+        self.sum_sq += mono * mono;
+        self.peak = self.peak.max(abs);
+        self.frames += 1;
+        self.total_frames += 1;
+        if self.frames >= BLOCK_FRAMES {
+            blocks.push(block_level(self.sum_sq, self.peak, self.frames));
+            self.sum_sq = 0.0;
+            self.peak = 0.0;
+            self.frames = 0;
+        }
+    }
+
+    fn flush(&mut self, blocks: &mut Vec<f32>) {
+        if self.frames > 0 {
+            blocks.push(block_level(self.sum_sq, self.peak, self.frames));
+            self.sum_sq = 0.0;
+            self.peak = 0.0;
+            self.frames = 0;
+        }
+    }
+}
+
+fn block_level(sum_sq: f32, peak: f32, frames: usize) -> f32 {
+    let rms = (sum_sq / frames.max(1) as f32).sqrt();
     // Blend RMS and peak so transients stay visible without hiding loud sections.
     (rms * 0.7 + peak * 0.3).clamp(0.0, 1.0)
 }
