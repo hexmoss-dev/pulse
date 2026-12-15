@@ -6,52 +6,59 @@ use std::time::Duration;
 use meridian_toolkit::{paint, prelude::*, style};
 
 use crate::{
-    DropState, Message, Pulse, StageLayout,
+    DropState, HeightTier, Message, Pulse, StageLayout,
     queue::{QueueItem, RepeatMode},
     tr,
     waveform::WAVEFORM_BINS,
 };
 
 const COVER_SIDE_REGULAR: f32 = 184.0;
-const COVER_SIDE_SHORT: f32 = 112.0;
+const COVER_SIDE_COMPACT: f32 = 72.0;
+const COVER_SIDE_ULTRA: f32 = 48.0;
 const COVER_RADIUS_REGULAR: f32 = 16.0;
-const COVER_RADIUS_SHORT: f32 = 12.0;
+const COVER_RADIUS_COMPACT: f32 = 10.0;
+const COVER_RADIUS_ULTRA: f32 = 8.0;
 const STAGE_MAX_WIDTH: f32 = 480.0;
 const SPECTRUM_HEIGHT_REGULAR: f32 = 40.0;
-const SPECTRUM_HEIGHT_SHORT: f32 = 32.0;
-const WAVEFORM_HEIGHT_REGULAR: f32 = 50.0;
-const WAVEFORM_HEIGHT_SHORT: f32 = 42.0;
+const SPECTRUM_HEIGHT_COMPACT: f32 = 32.0;
+const WAVEFORM_HEIGHT_REGULAR: f32 = 48.0;
+const WAVEFORM_HEIGHT_COMPACT: f32 = 44.0;
+const WAVEFORM_HEIGHT_ULTRA: f32 = 36.0;
 const VOLUME_MAX_WIDTH: f32 = 260.0;
-const VOLUME_SLIDER_MIN_REGULAR: f32 = 180.0;
-const VOLUME_SLIDER_MIN_COMPACT: f32 = 120.0;
+const VOLUME_SLIDER_MIN: f32 = 100.0;
 const PANEL_PADDING: f32 = 14.0;
 const PLACEHOLDER_BAR_LEVEL: f32 = 0.14;
 const DROP_INSET: f32 = 8.0;
 
 /// Builds the main page view (either the empty state or the active player stage).
-pub fn page_content(pulse: &Pulse) -> View<Message> {
+pub fn page_content(pulse: &Pulse, cx: &Context) -> View<Message> {
+    let layout = pulse.resolved_layout(cx);
     let body = match pulse.queue.current() {
-        Some(track) => active_stage(pulse, track),
+        Some(track) => active_stage(pulse, track, layout),
         None => empty_view(),
     };
     let mut layers = vec![body];
     if pulse.drop_state == DropState::Hovering {
-        layers.push(drop_halo(pulse.layout));
+        layers.push(drop_halo(cx));
     }
     overlay(layers)
         .expand()
+        .on_sized(Message::StageSized)
         .on_drop(|event| Some(dropped(event)))
         .into()
 }
 
-fn drop_halo(layout: StageLayout) -> View<Message> {
+fn drop_halo(cx: &Context) -> View<Message> {
+    let ws = cx.window_state();
     let halo = empty()
         .expand()
         .margin(Insets::all(DROP_INSET))
         .background(paint::ACCENT_SOFT)
         .border(2.0, paint::ACCENT)
-        .fade_transition(Spring::QUICK);
-    if layout.flush_corners {
+        .fade_transition(Spring::QUICK)
+        .hidden_from_access()
+        .key("drop-halo");
+    if ws.fullscreen || ws.maximized {
         halo.radius(10.0)
     } else {
         halo.radius_within(style::WINDOW_RADIUS, DROP_INSET)
@@ -77,33 +84,52 @@ fn empty_view() -> View<Message> {
     .into()
 }
 
-fn active_stage(pulse: &Pulse, track: &QueueItem) -> View<Message> {
-    let layout = pulse.layout;
-    let spacing = if layout.short_height { 8.0 } else { 12.0 };
-    let h_margin = if layout.compact_width { 14.0 } else { 24.0 };
-    let v_margin = if layout.short_height { 8.0 } else { 12.0 };
+fn active_stage(pulse: &Pulse, track: &QueueItem, layout: StageLayout) -> View<Message> {
+    let (spacing, v_margin) = match layout.height_tier {
+        HeightTier::Regular => (12.0, 12.0),
+        HeightTier::Compact => (12.0, 10.0),
+        HeightTier::UltraCompact => (8.0, 6.0),
+    };
+    let h_margin = if layout.compact_width { 16.0 } else { 24.0 };
+    let header_items: Vec<View<Message>> = match layout.height_tier {
+        HeightTier::Regular => vec![
+            cover_card(pulse, COVER_SIDE_REGULAR, COVER_RADIUS_REGULAR, 64.0),
+            track_headings(track, true),
+        ],
+        HeightTier::Compact => vec![
+            row![
+                cover_card(pulse, COVER_SIDE_COMPACT, COVER_RADIUS_COMPACT, 32.0),
+                track_headings(track, false),
+            ]
+            .spacing(12.0)
+            .align(Align::Fill, Align::Center)
+            .into(),
+        ],
+        HeightTier::UltraCompact => vec![
+            row![
+                cover_card(pulse, COVER_SIDE_ULTRA, COVER_RADIUS_ULTRA, 22.0),
+                track_headings(track, false),
+            ]
+            .spacing(10.0)
+            .align(Align::Fill, Align::Center)
+            .into(),
+        ],
+    };
     let stage = col![
-        cover_card(pulse, layout),
-        track_headings(track),
+        ..header_items,
         audio_graph(pulse, track, layout),
         transport_bar(pulse, layout),
-        volume_bar(pulse, layout),
+        volume_bar(pulse),
     ]
     .spacing(spacing)
-    .align(Align::Center, Align::Center)
-    .expand_width()
-    .max_width(STAGE_MAX_WIDTH)
+    .clamp(STAGE_MAX_WIDTH, STAGE_MAX_WIDTH)
     .margin(Insets::xy(h_margin, v_margin));
-    let centered = col![stage].expand_width().align(Align::Fill, Align::Center);
-    scroll(Axis::Down, centered).expand().into()
+    col![empty().expand_height(), stage, empty().expand_height()]
+        .expand()
+        .into()
 }
 
-fn cover_card(pulse: &Pulse, layout: StageLayout) -> View<Message> {
-    let (side, radius, icon_size) = if layout.short_height {
-        (COVER_SIDE_SHORT, COVER_RADIUS_SHORT, 44.0)
-    } else {
-        (COVER_SIDE_REGULAR, COVER_RADIUS_REGULAR, 64.0)
-    };
+fn cover_card(pulse: &Pulse, side: f32, radius: f32, icon_size: f32) -> View<Message> {
     let inner: View<Message> = match pulse.current_cover() {
         Some(cover) => fitted_picture_bytes(cover.bytes.clone())
             .min_size(side, side)
@@ -126,24 +152,27 @@ fn cover_card(pulse: &Pulse, layout: StageLayout) -> View<Message> {
         .into()
 }
 
-fn track_headings(track: &QueueItem) -> View<Message> {
+fn track_headings(track: &QueueItem, centered: bool) -> View<Message> {
     let subtitle = match (&track.artist, &track.album) {
         (Some(artist), Some(album)) => format!("{artist} · {album}"),
         (Some(artist), None) => artist.clone(),
         (None, Some(album)) => album.clone(),
         (None, None) => tr!("unknown-artist"),
     };
+    let text_align = if centered { Align::Fill } else { Align::Start };
+    let title_font = if centered { Font::TITLE } else { Font::HEADING };
     col![
         label(track.title.clone())
-            .font(Font::TITLE)
+            .font(title_font)
             .ellipsize()
-            .align(Align::Center, Align::Center),
+            .align(text_align, Align::Center),
         label(subtitle)
             .opacity(style::DIM)
             .ellipsize()
-            .align(Align::Center, Align::Center),
+            .align(text_align, Align::Center),
     ]
     .spacing(4.0)
+    .expand_width()
     .align(Align::Fill, Align::Center)
     .into()
 }
@@ -152,26 +181,23 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem, layout: StageLayout) -> View<Me
     let duration = pulse.current_duration(track);
     let position = pulse.displayed_position(duration);
     let progress = progress_fraction(position, duration);
-    let spectrum_h = if layout.short_height {
-        SPECTRUM_HEIGHT_SHORT
-    } else {
-        SPECTRUM_HEIGHT_REGULAR
-    };
-    let waveform_h = if layout.short_height {
-        WAVEFORM_HEIGHT_SHORT
-    } else {
-        WAVEFORM_HEIGHT_REGULAR
+    let (spectrum_h, waveform_h, gap) = match layout.height_tier {
+        HeightTier::Regular => (Some(SPECTRUM_HEIGHT_REGULAR), WAVEFORM_HEIGHT_REGULAR, 6.0),
+        HeightTier::Compact => (Some(SPECTRUM_HEIGHT_COMPACT), WAVEFORM_HEIGHT_COMPACT, 4.0),
+        HeightTier::UltraCompact => (None, WAVEFORM_HEIGHT_ULTRA, 4.0),
     };
 
-    let spectrum = levels(&pulse.spectrum_handle)
-        .spacing(2.0)
-        .radius(2.0)
-        .min_bar_height(2.0)
-        .peak_markers(true)
-        .color(paint::ACCENT)
-        .no_track()
-        .min_size(0.0, spectrum_h)
-        .accessible_name(tr!("spectrum-accessible-name"));
+    let spectrum = spectrum_h.map(|height| {
+        levels(&pulse.spectrum_handle)
+            .spacing(2.0)
+            .radius(2.0)
+            .min_bar_height(2.0)
+            .peak_markers(true)
+            .color(paint::ACCENT)
+            .no_track()
+            .min_size(0.0, height)
+            .accessible_name(tr!("spectrum-accessible-name"))
+    });
 
     let waveform = waveform_seek_bar(
         pulse.current_waveform_segments(),
@@ -191,8 +217,8 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem, layout: StageLayout) -> View<Me
     ]
     .align(Align::Fill, Align::Center);
 
-    col![spectrum, waveform, times]
-        .spacing(6.0)
+    col![..spectrum, waveform, times]
+        .spacing(gap)
         .align(Align::Fill, Align::Center)
         .into()
 }
@@ -255,32 +281,46 @@ fn waveform_seek_bar(
     .accessible_progress(f64::from(progress), (0.0, 1.0));
 
     let seekable = !duration.is_zero();
-    layers
-        .on_touch(move |touch| {
-            if !seekable {
-                return None;
-            }
-            if matches!(touch.phase, Phase::Canceled) {
-                return Some(Message::CancelScrub);
-            }
-            let width = touch.width.max(1.0);
-            let share = (touch.x / width).clamp(0.0, 1.0);
-            let held = matches!(touch.phase, Phase::Down | Phase::Moved);
-            Some(Message::Scrub(share, held))
-        })
-        .into()
+    let view = layers.focusable(seekable).on_touch(move |touch| {
+        if !seekable {
+            return None;
+        }
+        if matches!(touch.phase, Phase::Canceled) {
+            return Some(Message::CancelScrub);
+        }
+        let width = touch.width.max(1.0);
+        let share = (touch.x / width).clamp(0.0, 1.0);
+        let held = matches!(touch.phase, Phase::Down | Phase::Moved);
+        Some(Message::Scrub(share, held))
+    });
+    #[cfg(test)]
+    let view = view.on_placed(|at| Message::TestPlaced("waveform", at));
+    view.into()
+}
+
+fn toggle_icon_button(
+    icon_name: &str,
+    label_text: String,
+    active: bool,
+    on_press: Message,
+) -> View<Message> {
+    let btn = icon_button(icon_name, label_text).flat().on_press(on_press);
+    if active {
+        btn.background(paint::ACCENT_SOFT)
+            .foreground(paint::ACCENT_TEXT)
+            .into()
+    } else {
+        btn.into()
+    }
 }
 
 fn transport_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
-    let shuffle_btn = {
-        let btn = icon_button("media-playlist-shuffle-symbolic", tr!("action-shuffle"))
-            .on_press(Message::ToggleShuffle);
-        if pulse.queue.shuffle() {
-            btn.suggested()
-        } else {
-            btn.flat()
-        }
-    };
+    let shuffle_btn = toggle_icon_button(
+        "media-playlist-shuffle-symbolic",
+        tr!("action-shuffle"),
+        pulse.queue.shuffle(),
+        Message::ToggleShuffle,
+    );
 
     let prev_btn = icon_button("media-skip-backward-symbolic", tr!("action-previous"))
         .flat()
@@ -292,10 +332,12 @@ fn transport_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
     } else {
         ("media-playback-start-symbolic", tr!("action-play"))
     };
-    let play_btn = icon_button(play_icon, play_label)
-        .large()
+    let mut play_btn = icon_button(play_icon, play_label)
         .suggested()
         .on_press(Message::TogglePlayPause);
+    if layout.height_tier != HeightTier::UltraCompact {
+        play_btn = play_btn.large();
+    }
 
     let next_btn = icon_button("media-skip-forward-symbolic", tr!("action-next"))
         .flat()
@@ -304,10 +346,12 @@ fn transport_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
 
     let repeat_btn = repeat_button(pulse.queue.repeat());
 
-    row![shuffle_btn, prev_btn, play_btn, next_btn, repeat_btn]
+    let bar = row![shuffle_btn, prev_btn, play_btn, next_btn, repeat_btn]
         .spacing(if layout.compact_width { 8.0 } else { 12.0 })
-        .align(Align::Center, Align::Center)
-        .into()
+        .align(Align::Center, Align::Center);
+    #[cfg(test)]
+    let bar = bar.on_placed(|at| Message::TestPlaced("transport", at));
+    bar.into()
 }
 
 fn repeat_button(mode: RepeatMode) -> View<Message> {
@@ -328,15 +372,10 @@ fn repeat_button(mode: RepeatMode) -> View<Message> {
             true,
         ),
     };
-    let btn = icon_button(icon_name, title).on_press(Message::CycleRepeat);
-    if active {
-        btn.suggested().into()
-    } else {
-        btn.flat().into()
-    }
+    toggle_icon_button(icon_name, title, active, Message::CycleRepeat)
 }
 
-fn volume_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
+fn volume_bar(pulse: &Pulse) -> View<Message> {
     let effective = if pulse.muted { 0.0 } else { pulse.volume };
     let (vol_icon, mute_label) = if pulse.muted || pulse.volume <= 0.001 {
         ("audio-volume-muted-symbolic", tr!("action-unmute"))
@@ -347,25 +386,21 @@ fn volume_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
     } else {
         ("audio-volume-high-symbolic", tr!("action-mute"))
     };
-    let (slider_min, bar_min) = if layout.compact_width {
-        (VOLUME_SLIDER_MIN_COMPACT, 180.0)
-    } else {
-        (VOLUME_SLIDER_MIN_REGULAR, VOLUME_MAX_WIDTH)
-    };
-    row![
+    let bar = row![
         icon_button(vol_icon, mute_label)
             .flat()
             .on_press(Message::ToggleMute),
         slider(effective, Message::ScrubVolume)
-            .min_size(slider_min, 0.0)
+            .min_width(VOLUME_SLIDER_MIN)
             .expand_width()
             .accessible_name(tr!("volume-accessible-name")),
     ]
     .spacing(8.0)
-    .min_size(bar_min, 0.0)
-    .max_width(VOLUME_MAX_WIDTH)
-    .align(Align::Center, Align::Center)
-    .into()
+    .clamp(VOLUME_MAX_WIDTH, VOLUME_MAX_WIDTH)
+    .align(Align::Center, Align::Center);
+    #[cfg(test)]
+    let bar = bar.on_placed(|at| Message::TestPlaced("volume", at));
+    bar.into()
 }
 
 /// Builds the queue sidebar panel with drag-to-reorder handles, move/remove

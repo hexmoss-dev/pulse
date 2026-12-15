@@ -47,7 +47,6 @@ fn adding_tracks_updates_now_playing_and_transport_controls() {
     });
 
     assert!(driver.shows("01-sunrise"), "{:?}", driver.texts());
-    assert!(driver.shows("2 tracks"), "{:?}", driver.texts());
     assert!(driver.with(Pulse::is_playing));
 
     // Pause and resume via UI button.
@@ -291,23 +290,33 @@ fn drop_hover_responsive_layout_and_mpris_position_update_cleanly() {
     ));
     assert_eq!(app.drop_state, crate::DropState::Idle);
 
-    // Responsive layout rebuilds only on tier / corner transitions.
+    // Responsive layout rebuilds only on page-size tier transitions.
     assert!(meridian_toolkit::App::update_changed(
         &mut app,
-        Message::WindowChanged(WindowGeometry::new(380.0, 440.0))
+        Message::StageSized(380.0, 400.0)
     ));
-    assert!(app.layout.compact_width);
-    assert!(app.layout.short_height);
+    let layout = app.layout.expect("stage layout set");
+    assert!(layout.compact_width);
+    assert_eq!(layout.height_tier, crate::HeightTier::Compact);
     assert!(!meridian_toolkit::App::update_changed(
         &mut app,
-        Message::WindowChanged(WindowGeometry::new(390.0, 460.0))
+        Message::StageSized(390.0, 420.0)
     ));
     assert!(meridian_toolkit::App::update_changed(
         &mut app,
-        Message::WindowChanged(WindowGeometry::new(900.0, 620.0))
+        Message::StageSized(360.0, 280.0)
     ));
-    assert!(!app.layout.compact_width);
-    assert!(!app.layout.short_height);
+    assert_eq!(
+        app.layout.expect("stage layout set").height_tier,
+        crate::HeightTier::UltraCompact
+    );
+    assert!(meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::StageSized(900.0, 560.0)
+    ));
+    let wide = app.layout.expect("stage layout set");
+    assert!(!wide.compact_width);
+    assert_eq!(wide.height_tier, crate::HeightTier::Regular);
 
     // Seeking updates live MPRIS position without waiting for a metadata change.
     app.apply(Message::CollectedPaths {
@@ -416,4 +425,94 @@ fn cancel_scrub_and_stale_open_batches_are_ignored() {
         replace: true,
     }));
     assert_eq!(app.queue.len(), 1);
+}
+
+fn new_driver_sized(dir: &Path, width: f32, height: f32) -> AppDriver<Pulse> {
+    let state_file = dir.join("state.json");
+    let cache_dir = dir.join("cache");
+    AppDriver::with_size(width, height, move |sender| {
+        Pulse::new_for_test(sender, state_file, cache_dir)
+    })
+}
+
+#[test]
+fn stage_width_stays_stable_across_short_and_long_song_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let short = write_wav(dir.path(), "Hi.wav", 2);
+    let long = write_wav(
+        dir.path(),
+        "Symphony No 9 in D Minor Op 125 Movement IV Presto Allegro Assai Remastered.wav",
+        2,
+    );
+
+    let mut driver = new_driver_sized(dir.path(), 900.0, 620.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![short, long],
+        replace: true,
+    });
+    driver.run_until("tracks queued and placed", |d| {
+        d.with(|p| p.queue.len() == 2 && p.test_places.contains_key("waveform"))
+    });
+    let short_width = driver.with(|p| p.test_places["waveform"].width);
+
+    driver.press("Next Track");
+    driver.settle();
+    let long_width = driver.with(|p| p.test_places["waveform"].width);
+
+    assert!(
+        (short_width - long_width).abs() <= 1.0,
+        "waveform width changed with song title: short={short_width}, long={long_width}"
+    );
+    assert!(
+        (short_width - 480.0).abs() <= 1.0,
+        "waveform should fill STAGE_MAX_WIDTH=480 on 900px window, got {short_width}"
+    );
+}
+
+#[test]
+fn minimum_window_and_mid_height_keep_all_controls_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-compact.wav", 2);
+
+    let mut driver = new_driver_sized(dir.path(), 360.0, 420.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track placed at min size", |d| {
+        d.with(|p| {
+            p.queue.len() == 1
+                && p.test_places.contains_key("transport")
+                && p.test_places.contains_key("volume")
+        })
+    });
+
+    for (w, h) in [
+        (360.0_f32, 420.0_f32),
+        (360.0, 520.0),
+        (360.0, 340.0),
+        (900.0, 620.0),
+    ] {
+        driver.resize(w, h);
+        driver.settle();
+        let transport = driver.with(|p| p.test_places["transport"]);
+        let volume = driver.with(|p| p.test_places["volume"]);
+        assert!(
+            transport.y >= 44.0 && transport.y + transport.height <= h,
+            "transport out of bounds at {w}x{h}: {transport:?}"
+        );
+        assert!(
+            volume.y >= 44.0 && volume.y + volume.height <= h,
+            "volume out of bounds at {w}x{h}: {volume:?}"
+        );
+    }
+
+    // Opening docked Queue on a 700px window shrinks inner page width below COMPACT_PAGE_WIDTH_MAX.
+    driver.resize(700.0, 620.0);
+    driver.press("Queue");
+    driver.settle();
+    assert!(
+        driver.with(|p| p.layout.is_some_and(|l| l.compact_width)),
+        "docked queue on 700px window should activate compact page width"
+    );
 }

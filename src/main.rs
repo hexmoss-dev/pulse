@@ -42,8 +42,9 @@ const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 const VOLUME_STEP: f32 = 0.05;
 const QUEUE_PANEL_MIN: f32 = 280.0;
 const QUEUE_PANEL_MAX: f32 = 380.0;
-const COMPACT_WIDTH_MAX: f32 = 430.0;
-const SHORT_HEIGHT_MAX: f32 = 520.0;
+const COMPACT_PAGE_WIDTH_MAX: f32 = 420.0;
+const COMPACT_PAGE_HEIGHT_MAX: f32 = 510.0;
+const ULTRA_COMPACT_PAGE_HEIGHT_MAX: f32 = 320.0;
 const META_BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -54,23 +55,46 @@ pub enum DropState {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeightTier {
+    #[default]
+    Regular,
+    Compact,
+    UltraCompact,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StageLayout {
     pub compact_width: bool,
-    pub short_height: bool,
-    pub flush_corners: bool,
+    pub height_tier: HeightTier,
 }
 
 impl StageLayout {
-    pub fn from_geometry(geometry: &WindowGeometry) -> Self {
+    pub fn from_page_size(width: f32, height: f32) -> Self {
+        let compact_width = width.is_finite() && width > 0.0 && width < COMPACT_PAGE_WIDTH_MAX;
+        let height_tier = if height.is_finite() && height > 0.0 {
+            if height < ULTRA_COMPACT_PAGE_HEIGHT_MAX {
+                HeightTier::UltraCompact
+            } else if height < COMPACT_PAGE_HEIGHT_MAX {
+                HeightTier::Compact
+            } else {
+                HeightTier::Regular
+            }
+        } else {
+            HeightTier::Regular
+        };
         Self {
-            compact_width: geometry.width.is_finite()
-                && geometry.width > 0.0
-                && geometry.width < COMPACT_WIDTH_MAX,
-            short_height: geometry.height.is_finite()
-                && geometry.height > 0.0
-                && geometry.height < SHORT_HEIGHT_MAX,
-            flush_corners: geometry.state.fullscreen || geometry.state.maximized,
+            compact_width,
+            height_tier,
         }
+    }
+
+    pub fn from_context(cx: &Context) -> Self {
+        let Some((width, height)) = cx.size() else {
+            return Self::default();
+        };
+        let page_height =
+            (height - meridian_toolkit::toolbar_height(cx.style().corner_scale)).max(0.0);
+        Self::from_page_size(width, page_height)
     }
 }
 
@@ -180,9 +204,12 @@ pub enum Message {
     CancelScrub,
     SeekBy(i64),
     ToggleQueue,
+    StageSized(f32, f32),
     WindowChanged(WindowGeometry),
     SpectrumTick,
     CloseRequested,
+    #[cfg(test)]
+    TestPlaced(&'static str, Placed),
 }
 
 pub struct Pulse {
@@ -213,13 +240,15 @@ pub struct Pulse {
     last_nonzero_volume: f32,
     pub(crate) muted: bool,
     pub(crate) drop_state: DropState,
-    pub(crate) layout: StageLayout,
+    pub(crate) layout: Option<StageLayout>,
     status: PlaybackStatus,
     scrubbing: Option<f32>,
     displayed_second: u64,
     prev_restart_ready: bool,
     last_position: Duration,
     suspended: Cell<bool>,
+    #[cfg(test)]
+    pub(crate) test_places: HashMap<&'static str, Placed>,
 }
 
 impl Pulse {
@@ -289,13 +318,15 @@ impl Pulse {
             last_nonzero_volume: 1.0,
             muted: false,
             drop_state: DropState::Idle,
-            layout: StageLayout::default(),
+            layout: None,
             status: PlaybackStatus::Stopped,
             scrubbing: None,
             displayed_second: 0,
             prev_restart_ready: false,
             last_position: Duration::ZERO,
             suspended: Cell::new(false),
+            #[cfg(test)]
+            test_places: HashMap::new(),
         };
         pulse.restore_persisted();
         pulse
@@ -774,21 +805,28 @@ impl Pulse {
                 self.sender.toast(tr!("toast-queue-cleared"));
             }
             Message::ToggleQueue => self.queue_open = !self.queue_open,
+            Message::StageSized(width, height) => {
+                let next_layout = StageLayout::from_page_size(width, height);
+                if self.layout == Some(next_layout) {
+                    return false;
+                }
+                self.layout = Some(next_layout);
+            }
             Message::WindowChanged(geometry) => {
                 let was = self.suspended.replace(geometry.state.suspended);
                 if was != geometry.state.suspended {
                     self.update_spectrum_driver();
-                }
-                let next_layout = StageLayout::from_geometry(&geometry);
-                if next_layout != self.layout {
-                    self.layout = next_layout;
-                    return true;
                 }
                 return false;
             }
             Message::CloseRequested => {
                 self.persist_state_sync();
                 self.sender.close();
+                return false;
+            }
+            #[cfg(test)]
+            Message::TestPlaced(name, placed) => {
+                self.test_places.insert(name, placed);
                 return false;
             }
             _ => return false,
@@ -1162,8 +1200,12 @@ impl Pulse {
         self.sync_mpris();
     }
 
-    fn page(&self) -> Page<Message> {
-        let mut page = Page::new(ui::page_content(self))
+    pub(crate) fn resolved_layout(&self, cx: &Context) -> StageLayout {
+        self.layout.unwrap_or_else(|| StageLayout::from_context(cx))
+    }
+
+    fn page(&self, cx: &Context) -> Page<Message> {
+        Page::new(ui::page_content(self, cx))
             .action(
                 icon_button("list-add-symbolic", tr!("action-add-files"))
                     .on_press(Message::ChooseFiles { replace: false }),
@@ -1171,14 +1213,7 @@ impl Pulse {
             .action(
                 icon_button("sidebar-show-right-symbolic", tr!("action-toggle-queue"))
                     .on_press(Message::ToggleQueue),
-            );
-        if let Some(track) = self.queue.current() {
-            page = page.title(track.title.clone());
-            if self.queue.len() > 1 {
-                page = page.subtitle(tr!("queue-track-count", count = self.queue.len()));
-            }
-        }
-        page
+            )
     }
 
     fn menu(&self) -> Vec<Vec<MenuItem<Message>>> {
@@ -1272,7 +1307,7 @@ impl App for Pulse {
         });
         let seek_secs = i64::try_from(SEEK_STEP.as_secs()).unwrap_or(5);
 
-        Body::page(self.page())
+        Body::page(self.page(cx))
             .window_title(window_title)
             .menu(self.menu())
             .shortcuts(Self::shortcuts())
