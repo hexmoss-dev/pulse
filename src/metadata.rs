@@ -28,7 +28,7 @@ const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct CoverArt {
     pub bytes: Arc<[u8]>,
-    pub mime: String,
+    pub content_hash: u64,
     pub cached_path: Option<PathBuf>,
 }
 
@@ -101,11 +101,8 @@ fn probe_track_duration(tracks: &[symphonia::core::formats::Track]) -> Option<Du
             let time_base = params
                 .time_base
                 .or_else(|| params.sample_rate.map(|rate| TimeBase::new(1, rate)))?;
-            let time = time_base.calc_time(params.n_frames?);
-            Some(
-                Duration::from_secs(time.seconds)
-                    .saturating_add(Duration::from_secs_f64(time.frac)),
-            )
+            let duration = crate::decode::time_to_duration(time_base, params.n_frames?);
+            (!duration.is_zero()).then_some(duration)
         })
 }
 
@@ -176,9 +173,10 @@ impl ExtractedTags {
         let album = self.album.filter(|text| !text.trim().is_empty());
         let cover = self.cover.map(|(bytes, mime)| {
             let cached_path = cache_dir.and_then(|dir| write_cover_cache(dir, path, &mime, &bytes));
+            let content_hash = stable_hash(&bytes);
             CoverArt {
                 bytes: Arc::from(bytes),
-                mime,
+                content_hash,
                 cached_path,
             }
         });

@@ -4,6 +4,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -21,6 +22,8 @@ pub const WAVEFORM_BINS: usize = 128;
 /// Frames per intermediate envelope block (~5 ms at 48 kHz) before resampling
 /// down to `WAVEFORM_BINS` so memory stays bounded even on multi-hour files.
 const BLOCK_FRAMES: usize = 256;
+/// Skip isolated corrupt frames while stopping hangs on malformed files.
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
 
 /// Computed waveform amplitude envelope (`0.0..=1.0` per bin) and decoded duration.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,19 +48,39 @@ struct CachedWaveform {
 }
 
 /// Loads the cached waveform for `path` from `cache_dir` if its stamp matches,
+/// otherwise computes it via a single decode pass unless `cancel` is set.
+///
+/// # Errors
+/// Returns an error if the audio file cannot be opened or decoded.
+pub fn load_or_compute_cancelable(
+    path: &Path,
+    cache_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<Waveform>, DecodeError> {
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let stamp = read_stamp(path)?;
+    let cache_file = cache_path(cache_dir, path);
+    if let Some(cached) = read_cached(&cache_file, path, stamp) {
+        return Ok(Some(cached));
+    }
+    let Some(waveform) = compute_waveform_cancelable(path, cancel)? else {
+        return Ok(None);
+    };
+    write_cached(&cache_file, path, stamp, &waveform);
+    Ok(Some(waveform))
+}
+
+/// Loads the cached waveform for `path` from `cache_dir` if its stamp matches,
 /// otherwise computes it via a single decode pass and writes the cache atomically.
 ///
 /// # Errors
 /// Returns an error if the audio file cannot be opened or decoded.
+#[cfg(test)]
 pub fn load_or_compute(path: &Path, cache_dir: &Path) -> Result<Waveform, DecodeError> {
-    let stamp = read_stamp(path)?;
-    let cache_file = cache_path(cache_dir, path);
-    if let Some(cached) = read_cached(&cache_file, path, stamp) {
-        return Ok(cached);
-    }
-    let waveform = compute_waveform(path)?;
-    write_cached(&cache_file, path, stamp, &waveform);
-    Ok(waveform)
+    let never = AtomicBool::new(false);
+    load_or_compute_cancelable(path, cache_dir, &never)?.ok_or(DecodeError::NoSupportedTrack)
 }
 
 /// Reads a cached waveform only if it exists and matches `path`'s current file stamp.
@@ -72,7 +95,16 @@ pub fn load_cached(path: &Path, cache_dir: &Path) -> Option<Waveform> {
 ///
 /// # Errors
 /// Returns an error if opening or decoding fails.
+#[cfg(test)]
 pub fn compute_waveform(path: &Path) -> Result<Waveform, DecodeError> {
+    let never = AtomicBool::new(false);
+    compute_waveform_cancelable(path, &never)?.ok_or(DecodeError::NoSupportedTrack)
+}
+
+fn compute_waveform_cancelable(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<Waveform>, DecodeError> {
     let mut audio = DecodedAudio::open(path)?;
     let sample_rate = audio.sample_rate().max(1);
     let container_duration = audio.duration();
@@ -83,15 +115,29 @@ pub fn compute_waveform(path: &Path) -> Result<Waveform, DecodeError> {
     });
     let mut blocks = Vec::with_capacity(est_blocks);
     let mut accum = BlockAccum::default();
+    let mut consecutive_errors = 0_usize;
 
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         pcm.clear();
         match audio.decode_next(&mut pcm) {
-            Ok(Some(_)) => {}
+            Ok(Some(_)) => {
+                consecutive_errors = 0;
+            }
             Ok(None) => break,
             Err(DecodeError::Media(meridian_media::audio::AudioError::Symphonia(
-                symphonia::core::errors::Error::DecodeError(_),
-            ))) => continue,
+                symphonia::core::errors::Error::DecodeError(msg),
+            ))) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(DecodeError::Container(
+                        symphonia::core::errors::Error::DecodeError(msg),
+                    ));
+                }
+                continue;
+            }
             Err(err) => return Err(err),
         }
         let channels = audio.channels().max(1);
@@ -105,7 +151,7 @@ pub fn compute_waveform(path: &Path) -> Result<Waveform, DecodeError> {
         .filter(|dur| !dur.is_zero())
         .unwrap_or(decoded_duration);
     let bins = resample_and_normalize(&blocks, WAVEFORM_BINS);
-    Ok(Waveform { bins, duration })
+    Ok(Some(Waveform { bins, duration }))
 }
 
 #[derive(Default)]

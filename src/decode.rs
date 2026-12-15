@@ -46,6 +46,7 @@ struct OpusStream {
     track_id: u32,
     time_base: TimeBase,
     duration: Option<Duration>,
+    seek_target: Option<Duration>,
 }
 
 impl DecodedAudio {
@@ -61,7 +62,10 @@ impl DecodedAudio {
             Ok(audio) => Ok(Self(DecoderBackend::Symphonia(Box::new(audio)))),
             Err(primary_error) => match open_opus_stream(path, extension) {
                 Ok(opus) => Ok(Self(DecoderBackend::Opus(Box::new(opus)))),
-                Err(_) => Err(DecodeError::Media(primary_error)),
+                Err(DecodeError::NoSupportedTrack | DecodeError::Container(_)) => {
+                    Err(DecodeError::Media(primary_error))
+                }
+                Err(opus_error) => Err(opus_error),
             },
         }
     }
@@ -147,6 +151,7 @@ fn open_opus_stream(path: &Path, extension: Option<&str>) -> Result<OpusStream, 
         track_id,
         time_base,
         duration,
+        seek_target: None,
     })
 }
 
@@ -182,7 +187,9 @@ impl OpusStream {
             },
         )?;
         self.decoder.reset();
-        Ok(time_to_duration(self.time_base, seeked.required_ts))
+        let target = time_to_duration(self.time_base, seeked.required_ts);
+        self.seek_target = Some(target);
+        Ok(target)
     }
 
     fn decode_next(&mut self, out: &mut Vec<f32>) -> Result<Option<Duration>, DecodeError> {
@@ -197,13 +204,69 @@ impl OpusStream {
             if packet.track_id() != self.track_id {
                 continue;
             }
+            let start = out.len();
             self.decoder.decode(packet.buf(), out)?;
-            return Ok(Some(time_to_duration(self.time_base, packet.ts())));
+            let pts = time_to_duration(self.time_base, packet.ts());
+            return Ok(Some(self.trim_to_seek_target(pts, start, out)));
         }
+    }
+
+    fn trim_to_seek_target(&mut self, pts: Duration, start: usize, out: &mut Vec<f32>) -> Duration {
+        let Some(target) = self.seek_target.take() else {
+            return pts;
+        };
+        let early = target.saturating_sub(pts);
+        let rate = f64::from(self.decoder.sample_rate());
+        let channels = self.decoder.channels().clamp(1, 2);
+        let frames = (early.as_secs_f64() * rate).round() as usize;
+        let samples = frames.saturating_mul(channels);
+        if samples >= out.len() - start {
+            out.truncate(start);
+            self.seek_target = Some(target);
+            return target;
+        }
+        out.drain(start..start + samples);
+        pts.max(target)
     }
 }
 
-fn time_to_duration(time_base: TimeBase, ts: u64) -> Duration {
-    let time = time_base.calc_time(ts);
-    Duration::from_secs(time.seconds).saturating_add(Duration::from_secs_f64(time.frac))
+pub(crate) fn time_to_duration(time_base: TimeBase, ts: u64) -> Duration {
+    if time_base.denom == 0 {
+        return Duration::ZERO;
+    }
+    symphonia_time_to_duration(time_base.calc_time(ts))
+}
+
+fn symphonia_time_to_duration(time: Time) -> Duration {
+    let frac = if time.frac.is_finite() && time.frac >= 0.0 {
+        Duration::from_secs_f64(time.frac.min(1.0))
+    } else {
+        Duration::ZERO
+    };
+    Duration::from_secs(time.seconds).saturating_add(frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_to_duration_guards_invalid_timebase_and_non_finite_fraction() {
+        assert_eq!(
+            time_to_duration(TimeBase { numer: 1, denom: 0 }, 48_000),
+            Duration::ZERO
+        );
+        assert_eq!(
+            symphonia_time_to_duration(Time::new(3, f64::NAN)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            symphonia_time_to_duration(Time::new(3, -0.5)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            time_to_duration(TimeBase::new(1, 48_000), 72_000),
+            Duration::from_millis(1500)
+        );
+    }
 }

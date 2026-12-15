@@ -30,7 +30,7 @@ use crate::{
     engine::{AudioEngine, EngineEvent},
     metadata::{CoverArt, TrackMeta},
     mpris::{MprisCommand, MprisService, MprisState, PlaybackStatus},
-    queue::{Queue, QueueItem},
+    queue::{Queue, QueueItem, StateSaver},
     spectrum::{SPECTRUM_BARS, SpectrumAnalyzer},
     waveform::Waveform,
 };
@@ -136,6 +136,7 @@ pub enum Message {
         replace: bool,
     },
     CollectedPaths {
+        generation: u64,
         paths: Vec<PathBuf>,
         replace: bool,
     },
@@ -152,7 +153,7 @@ pub enum Message {
     MetaBatch(Vec<(u64, PathBuf, TrackMeta)>),
     WaveformReady {
         path: PathBuf,
-        waveform: Waveform,
+        waveform: Option<Waveform>,
     },
     DropHover(bool),
     DropFiles(Vec<PathBuf>),
@@ -176,6 +177,7 @@ pub enum Message {
     AdjustVolume(f32),
     ToggleMute,
     Scrub(f32, bool),
+    CancelScrub,
     SeekBy(i64),
     ToggleQueue,
     WindowChanged(WindowGeometry),
@@ -188,6 +190,7 @@ pub struct Pulse {
     engine: AudioEngine,
     mpris: MprisService,
     state_file: PathBuf,
+    state_saver: StateSaver,
     cache_dir: PathBuf,
     pub(crate) queue: Queue,
     pub(crate) spectrum_handle: LevelsHandle,
@@ -195,15 +198,19 @@ pub struct Pulse {
     spectrum_timer: Option<Timer>,
     pcm_scratch: Vec<f32>,
     covers: HashMap<PathBuf, CoverArt>,
+    cover_blobs: HashMap<u64, Arc<[u8]>>,
     waveforms: HashMap<PathBuf, Waveform>,
     waveform_segments: HashMap<PathBuf, Vec<Segment>>,
     placeholder_segments: Vec<Segment>,
     waveform_task: Option<Task>,
+    waveform_cancel: Arc<AtomicBool>,
     meta_cancel: Arc<AtomicBool>,
+    open_generation: u64,
     choosing: Option<Task>,
     pub(crate) reorder: Reorder<u64>,
     pub(crate) queue_open: bool,
     pub(crate) volume: f32,
+    last_nonzero_volume: f32,
     pub(crate) muted: bool,
     pub(crate) drop_state: DropState,
     pub(crate) layout: StageLayout,
@@ -225,7 +232,8 @@ impl Pulse {
         let mpris = MprisService::start(move |cmd| {
             let _ = mpris_sender.send(Message::Mpris(cmd));
         });
-        Self::with_backends(sender, engine, mpris, state_file, cache_dir)
+        let state_saver = StateSaver::background(state_file.clone());
+        Self::with_backends(sender, engine, mpris, state_file, state_saver, cache_dir)
     }
 
     #[cfg(test)]
@@ -234,11 +242,13 @@ impl Pulse {
         state_file: PathBuf,
         cache_dir: PathBuf,
     ) -> Self {
+        let state_saver = StateSaver::inline(state_file.clone());
         Self::with_backends(
             sender,
             AudioEngine::headless(),
             MprisService::disabled(),
             state_file,
+            state_saver,
             cache_dir,
         )
     }
@@ -248,6 +258,7 @@ impl Pulse {
         engine: AudioEngine,
         mpris: MprisService,
         state_file: PathBuf,
+        state_saver: StateSaver,
         cache_dir: PathBuf,
     ) -> Self {
         let mut pulse = Self {
@@ -255,6 +266,7 @@ impl Pulse {
             engine,
             mpris,
             state_file,
+            state_saver,
             cache_dir,
             queue: Queue::new(),
             spectrum_handle: LevelsHandle::new(SPECTRUM_BARS),
@@ -262,15 +274,19 @@ impl Pulse {
             spectrum_timer: None,
             pcm_scratch: Vec::with_capacity(2048),
             covers: HashMap::new(),
+            cover_blobs: HashMap::new(),
             waveforms: HashMap::new(),
             waveform_segments: HashMap::new(),
             placeholder_segments: ui::placeholder_waveform_segments(),
             waveform_task: None,
+            waveform_cancel: Arc::new(AtomicBool::new(false)),
             meta_cancel: Arc::new(AtomicBool::new(false)),
+            open_generation: 0,
             choosing: None,
             reorder: Reorder::new(),
             queue_open: false,
             volume: 1.0,
+            last_nonzero_volume: 1.0,
             muted: false,
             drop_state: DropState::Idle,
             layout: StageLayout::default(),
@@ -317,7 +333,9 @@ impl Pulse {
     }
 
     pub(crate) fn displayed_position(&self, duration: Duration) -> Duration {
-        if let Some(share) = self.scrubbing {
+        if let Some(share) = self.scrubbing
+            && share.is_finite()
+        {
             return duration.mul_f32(share.clamp(0.0, 1.0));
         }
         if self.is_playing() {
@@ -343,7 +361,14 @@ impl Pulse {
         let Some(saved) = queue::load_state(&self.state_file) else {
             return;
         };
-        self.volume = saved.volume.clamp(0.0, 1.0);
+        self.volume = if saved.volume.is_finite() {
+            saved.volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if self.volume > 0.001 {
+            self.last_nonzero_volume = self.volume;
+        }
         self.muted = saved.muted;
         self.engine.set_volume(self.volume);
         self.engine.set_muted(self.muted);
@@ -367,7 +392,14 @@ impl Pulse {
         let snapshot = self
             .queue
             .snapshot(self.current_position(), self.volume, self.muted);
-        queue::save_state(&self.state_file, &snapshot);
+        self.state_saver.save(snapshot);
+    }
+
+    fn persist_state_sync(&self) {
+        let snapshot = self
+            .queue
+            .snapshot(self.current_position(), self.volume, self.muted);
+        self.state_saver.save_sync(snapshot);
     }
 
     fn sync_mpris(&self) {
@@ -417,6 +449,7 @@ impl Pulse {
     }
 
     fn stop_playback(&mut self) {
+        self.cancel_waveform_task();
         self.status = PlaybackStatus::Stopped;
         self.scrubbing = None;
         self.last_position = Duration::ZERO;
@@ -431,6 +464,12 @@ impl Pulse {
     fn cancel_meta_reads(&mut self) {
         self.meta_cancel.store(true, Ordering::Release);
         self.meta_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    fn cancel_waveform_task(&mut self) {
+        self.waveform_cancel.store(true, Ordering::Release);
+        self.waveform_cancel = Arc::new(AtomicBool::new(false));
+        self.waveform_task = None;
     }
 
     fn spawn_meta_batch(&self, mut items: Vec<(u64, PathBuf)>, priority_id: Option<u64>) {
@@ -479,26 +518,24 @@ impl Pulse {
     }
 
     fn ensure_waveform(&mut self, path: PathBuf) {
+        self.cancel_waveform_task();
         if self.waveforms.contains_key(&path) {
             return;
         }
         let cache = self.cache_dir.clone();
-        self.waveform_task =
-            Some(self.sender.spawn_blocking(move || {
-                match waveform::load_or_compute(&path, &cache) {
-                    Ok(waveform) => Message::WaveformReady { path, waveform },
-                    Err(error) => {
-                        tracing::debug!("waveform decode failed for {}: {error}", path.display());
-                        Message::WaveformReady {
-                            path,
-                            waveform: Waveform {
-                                bins: vec![0.1; waveform::WAVEFORM_BINS],
-                                duration: Duration::ZERO,
-                            },
-                        }
+        let cancel = Arc::clone(&self.waveform_cancel);
+        self.waveform_task = Some(self.sender.spawn_blocking(move || {
+            match waveform::load_or_compute_cancelable(&path, &cache, &cancel) {
+                Ok(waveform) => Message::WaveformReady { path, waveform },
+                Err(error) => {
+                    tracing::debug!("waveform decode failed for {}: {error}", path.display());
+                    Message::WaveformReady {
+                        path,
+                        waveform: None,
                     }
                 }
-            }));
+            }
+        }));
     }
 
     fn retain_cached_for_queue(&mut self) {
@@ -510,6 +547,13 @@ impl Pulse {
             .collect();
         self.covers
             .retain(|path, _| queued.contains(path.as_path()));
+        let active_hashes: std::collections::HashSet<u64> = self
+            .covers
+            .values()
+            .map(|cover| cover.content_hash)
+            .collect();
+        self.cover_blobs
+            .retain(|hash, _| active_hashes.contains(hash));
         self.waveforms
             .retain(|path, _| queued.contains(path.as_path()));
         self.waveform_segments
@@ -581,15 +625,29 @@ impl Pulse {
         match message {
             Message::SpectrumTick => return self.step_spectrum(),
             Message::OpenPaths { paths, replace } => {
+                if replace {
+                    self.open_generation = self.open_generation.wrapping_add(1);
+                }
+                let generation = self.open_generation;
                 self.sender
                     .spawn_blocking(move || Message::CollectedPaths {
+                        generation,
                         paths: library::collect_audio_paths(&paths),
                         replace,
                     })
                     .detach();
                 return false;
             }
-            Message::CollectedPaths { paths, replace } => self.add_collected(paths, replace),
+            Message::CollectedPaths {
+                generation,
+                paths,
+                replace,
+            } => {
+                if generation != self.open_generation {
+                    return false;
+                }
+                self.add_collected(paths, replace);
+            }
             Message::ChooseFiles { replace } => {
                 self.open_chooser(false, replace);
                 return false;
@@ -612,6 +670,12 @@ impl Pulse {
             }
             Message::MetaBatch(batch) => return self.apply_meta_batch(batch),
             Message::WaveformReady { path, waveform } => {
+                let Some(waveform) = waveform else {
+                    return false;
+                };
+                if !self.queue.items().iter().any(|item| item.path == path) {
+                    return false;
+                }
                 if !waveform.duration.is_zero() {
                     self.queue
                         .update_duration_for_path(&path, waveform.duration);
@@ -636,8 +700,10 @@ impl Pulse {
                 let had_hover = self.drop_state == DropState::Hovering;
                 self.drop_state = DropState::Idle;
                 if !paths.is_empty() {
+                    let generation = self.open_generation;
                     self.sender
                         .spawn_blocking(move || Message::CollectedPaths {
+                            generation,
                             paths: library::collect_audio_paths(&paths),
                             replace: false,
                         })
@@ -673,13 +739,13 @@ impl Pulse {
             Message::SetVolume(value) => self.set_volume(value, true),
             Message::ScrubVolume(value, held) => self.set_volume(value, !held),
             Message::AdjustVolume(delta) => self.set_volume(self.volume + delta, true),
-            Message::ToggleMute => {
-                self.muted = !self.muted;
-                self.engine.set_muted(self.muted);
-                self.sync_mpris();
-                self.persist_state();
-            }
+            Message::ToggleMute => self.toggle_mute(),
             Message::Scrub(share, held) => self.apply_scrub(share, held),
+            Message::CancelScrub => {
+                if self.scrubbing.take().is_none() {
+                    return false;
+                }
+            }
             Message::SeekBy(delta_secs) => self.seek_relative(delta_secs),
             other => return self.apply_queue_and_window(other),
         }
@@ -700,6 +766,7 @@ impl Pulse {
                 if self.queue.is_empty() {
                     return false;
                 }
+                self.open_generation = self.open_generation.wrapping_add(1);
                 self.cancel_meta_reads();
                 self.queue.clear();
                 self.retain_cached_for_queue();
@@ -720,7 +787,7 @@ impl Pulse {
                 return false;
             }
             Message::CloseRequested => {
-                self.persist_state();
+                self.persist_state_sync();
                 self.sender.close();
                 return false;
             }
@@ -783,7 +850,12 @@ impl Pulse {
             }
             self.queue
                 .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
-            if let Some(cover) = meta.cover {
+            if let Some(mut cover) = meta.cover {
+                let shared_bytes = self
+                    .cover_blobs
+                    .entry(cover.content_hash)
+                    .or_insert_with(|| Arc::clone(&cover.bytes));
+                cover.bytes = Arc::clone(shared_bytes);
                 self.covers.insert(path, cover);
             }
         }
@@ -869,7 +941,7 @@ impl Pulse {
             }
             MprisCommand::Raise => return false,
             MprisCommand::Quit => {
-                self.persist_state();
+                self.persist_state_sync();
                 self.sender.close();
                 return false;
             }
@@ -980,9 +1052,12 @@ impl Pulse {
             0.0
         };
         self.volume = clamped;
-        if clamped > 0.0 && self.muted {
-            self.muted = false;
-            self.engine.set_muted(false);
+        if clamped > 0.001 {
+            self.last_nonzero_volume = clamped;
+            if self.muted {
+                self.muted = false;
+                self.engine.set_muted(false);
+            }
         }
         self.engine.set_volume(clamped);
         self.sync_mpris();
@@ -991,7 +1066,29 @@ impl Pulse {
         }
     }
 
+    fn toggle_mute(&mut self) {
+        if !self.muted && self.volume <= 0.001 {
+            let restored = self.last_nonzero_volume.clamp(0.1, 1.0);
+            self.volume = restored;
+            self.engine.set_volume(restored);
+            self.engine.set_muted(false);
+        } else {
+            self.muted = !self.muted;
+            if !self.muted && self.volume <= 0.001 {
+                let restored = self.last_nonzero_volume.clamp(0.1, 1.0);
+                self.volume = restored;
+                self.engine.set_volume(restored);
+            }
+            self.engine.set_muted(self.muted);
+        }
+        self.sync_mpris();
+        self.persist_state();
+    }
+
     fn apply_scrub(&mut self, share: f32, held: bool) {
+        if !share.is_finite() {
+            return;
+        }
         let Some(track) = self.queue.current() else {
             return;
         };
@@ -1016,9 +1113,12 @@ impl Pulse {
         let duration = self.current_duration(track);
         let current = self.current_position();
         let target = if delta_secs >= 0 {
-            current
-                .saturating_add(Duration::from_secs(delta_secs.unsigned_abs()))
-                .min(duration)
+            let advanced = current.saturating_add(Duration::from_secs(delta_secs.unsigned_abs()));
+            if duration.is_zero() {
+                advanced
+            } else {
+                advanced.min(duration)
+            }
         } else {
             current.saturating_sub(Duration::from_secs(delta_secs.unsigned_abs()))
         };
@@ -1032,9 +1132,12 @@ impl Pulse {
         let duration = self.current_duration(track);
         let current = self.current_position();
         let target = if offset_us >= 0 {
-            current
-                .saturating_add(Duration::from_micros(offset_us.unsigned_abs()))
-                .min(duration)
+            let advanced = current.saturating_add(Duration::from_micros(offset_us.unsigned_abs()));
+            if duration.is_zero() {
+                advanced
+            } else {
+                advanced.min(duration)
+            }
         } else {
             current.saturating_sub(Duration::from_micros(offset_us.unsigned_abs()))
         };

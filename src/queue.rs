@@ -3,6 +3,8 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Sender},
+    thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -221,6 +223,11 @@ impl Queue {
         let Some(pos) = self.items.iter().position(|item| item.id == id) else {
             return false;
         };
+        let shuffle_pos = if self.shuffle && self.current == Some(pos) {
+            self.shuffle_order.iter().position(|&idx| idx == pos)
+        } else {
+            None
+        };
         self.items.remove(pos);
         self.shuffle_order.retain(|&idx| idx != pos);
         for idx in &mut self.shuffle_order {
@@ -232,6 +239,12 @@ impl Queue {
             Some(cur) if cur == pos => {
                 self.current = if self.items.is_empty() {
                     None
+                } else if let Some(order_pos) = shuffle_pos {
+                    self.shuffle_order
+                        .get(order_pos)
+                        .or_else(|| self.shuffle_order.last())
+                        .copied()
+                        .or(Some(0))
                 } else {
                     Some(pos.min(self.items.len() - 1))
                 };
@@ -318,7 +331,7 @@ impl Queue {
         if self.items.is_empty() {
             return false;
         }
-        if self.repeat != RepeatMode::Off {
+        if self.repeat == RepeatMode::Queue {
             return true;
         }
         self.order_position()
@@ -330,7 +343,7 @@ impl Queue {
         if self.items.is_empty() {
             return false;
         }
-        if self.repeat != RepeatMode::Off {
+        if self.repeat == RepeatMode::Queue {
             return true;
         }
         self.order_position().is_some_and(|pos| pos > 0)
@@ -499,6 +512,104 @@ pub fn save_state(state_file: &Path, state: &PersistedState) {
     }
 }
 
+enum SaveCommand {
+    Write(PersistedState),
+    Flush(mpsc::Sender<()>),
+    Shutdown,
+}
+
+/// Serialized background writer that keeps state persistence off the UI thread
+/// while guaranteeing newer snapshots never race behind older ones.
+pub struct StateSaver {
+    state_file: PathBuf,
+    tx: Option<Sender<SaveCommand>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StateSaver {
+    pub fn background(state_file: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let path = state_file.clone();
+        let handle = thread::Builder::new()
+            .name("pulse-state".to_owned())
+            .spawn(move || run_saver(&path, &rx))
+            .ok();
+        Self {
+            state_file,
+            tx: handle.as_ref().map(|_| tx),
+            thread: handle,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn inline(state_file: PathBuf) -> Self {
+        Self {
+            state_file,
+            tx: None,
+            thread: None,
+        }
+    }
+
+    pub fn save(&self, state: PersistedState) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(SaveCommand::Write(state));
+        } else {
+            save_state(&self.state_file, &state);
+        }
+    }
+
+    pub fn save_sync(&self, state: PersistedState) {
+        if let Some(tx) = &self.tx {
+            let (done_tx, done_rx) = mpsc::channel();
+            if tx.send(SaveCommand::Write(state)).is_ok()
+                && tx.send(SaveCommand::Flush(done_tx)).is_ok()
+            {
+                let _ = done_rx.recv();
+            }
+        } else {
+            save_state(&self.state_file, &state);
+        }
+    }
+}
+
+impl Drop for StateSaver {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(SaveCommand::Shutdown);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_saver(path: &Path, rx: &mpsc::Receiver<SaveCommand>) {
+    while let Ok(cmd) = rx.recv() {
+        let mut latest = None;
+        let mut flushers = Vec::new();
+        let mut shutdown = false;
+
+        let mut absorb = |msg: SaveCommand| match msg {
+            SaveCommand::Write(snapshot) => latest = Some(snapshot),
+            SaveCommand::Flush(done) => flushers.push(done),
+            SaveCommand::Shutdown => shutdown = true,
+        };
+        absorb(cmd);
+        while let Ok(next) = rx.try_recv() {
+            absorb(next);
+        }
+        if let Some(snapshot) = latest {
+            save_state(path, &snapshot);
+        }
+        for done in flushers {
+            let _ = done.send(());
+        }
+        if shutdown {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,13 +664,30 @@ mod tests {
 
         // Repeat One repeats current on auto-advance, still steps manually.
         queue.set_repeat(RepeatMode::One);
+        assert!(queue.can_go_next());
+        assert!(!queue.can_go_previous());
         assert_eq!(queue.advance_next(true), Some(0));
         assert_eq!(queue.advance_next(false), Some(1));
+        assert!(!queue.can_go_next());
+        assert!(queue.can_go_previous());
 
         // Repeat Queue wraps both directions.
         queue.set_repeat(RepeatMode::Queue);
+        assert!(queue.can_go_next());
+        assert!(queue.can_go_previous());
         assert_eq!(queue.advance_next(true), Some(0));
         assert_eq!(queue.step_previous(), Some(1));
+    }
+
+    #[test]
+    fn removing_current_track_under_shuffle_advances_in_shuffle_order() {
+        let mut queue = Queue::new();
+        let ids = queue.append(paths(&["1.mp3", "2.mp3", "3.mp3", "4.mp3", "5.mp3"]));
+        queue.set_shuffle_with_seed(true, 42);
+        let expected_next = queue.index_at_order(1).expect("second shuffled slot");
+        assert!(queue.remove_id(ids[0]));
+        let expected_after = expected_next - 1;
+        assert_eq!(queue.current_index(), Some(expected_after));
     }
 
     #[test]
@@ -607,5 +735,24 @@ mod tests {
         assert_eq!(restored.current().map(|item| item.path.clone()), Some(b));
         assert!(restored.shuffle());
         assert_eq!(restored.repeat(), RepeatMode::Queue);
+    }
+
+    #[test]
+    fn background_state_saver_persists_latest_snapshot_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("async-state.json");
+        let saver = StateSaver::background(state_file.clone());
+        saver.save(PersistedState {
+            volume: 0.2,
+            ..PersistedState::default()
+        });
+        saver.save_sync(PersistedState {
+            volume: 0.85,
+            muted: true,
+            ..PersistedState::default()
+        });
+        let loaded = load_state(&state_file).expect("saved state loads");
+        assert!((loaded.volume - 0.85).abs() < 1e-4);
+        assert!(loaded.muted);
     }
 }

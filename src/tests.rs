@@ -176,6 +176,7 @@ fn spectrum_tick_updates_levels_in_place_without_rebuilding_body() {
         dir.path().join("cache2"),
     );
     app.apply(Message::CollectedPaths {
+        generation: app.open_generation,
         paths: vec![track],
         replace: true,
     });
@@ -310,9 +311,109 @@ fn drop_hover_responsive_layout_and_mpris_position_update_cleanly() {
 
     // Seeking updates live MPRIS position without waiting for a metadata change.
     app.apply(Message::CollectedPaths {
+        generation: app.open_generation,
         paths: vec![track],
         replace: true,
     });
     app.seek_to(Duration::from_secs(3));
     assert_eq!(app.mpris.position_us(), 3_000_000);
+}
+
+#[test]
+fn scrub_nan_does_not_panic_and_zero_duration_forward_seek_does_not_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "unknown-dur.wav", 10);
+    let driver = new_driver(dir.path());
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state4.json"),
+        dir.path().join("cache4"),
+    );
+    app.apply(Message::CollectedPaths {
+        generation: app.open_generation,
+        paths: vec![track],
+        replace: true,
+    });
+    app.last_position = Duration::from_secs(12);
+    app.status = crate::mpris::PlaybackStatus::Paused;
+
+    app.apply(Message::SeekBy(5));
+    assert_eq!(app.last_position, Duration::from_secs(17));
+
+    app.apply(Message::Scrub(f32::NAN, true));
+    app.apply(Message::Scrub(f32::NAN, false));
+    assert_eq!(
+        app.displayed_position(Duration::from_secs(10)),
+        Duration::from_secs(17)
+    );
+}
+
+#[test]
+fn unmuting_from_zero_volume_restores_audible_level() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "vol.wav", 2);
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track queued", |d| d.with(|p| p.queue.len() == 1));
+
+    driver.send(Message::SetVolume(0.6));
+    driver.send(Message::SetVolume(0.0));
+    assert!(!driver.with(|p| p.muted));
+    assert!(driver.with(|p| p.volume <= 1e-4));
+
+    driver.press("Unmute");
+    assert!(!driver.with(|p| p.muted));
+    assert!(
+        driver.with(|p| (p.volume - 0.6).abs() < 1e-4),
+        "expected audible volume restored to 0.6, got {}",
+        driver.with(|p| p.volume)
+    );
+}
+
+#[test]
+fn cancel_scrub_and_stale_open_batches_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write_wav(dir.path(), "first.wav", 5);
+    let stale = write_wav(dir.path(), "stale.wav", 5);
+    let driver = new_driver(dir.path());
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state5.json"),
+        dir.path().join("cache5"),
+    );
+
+    app.apply(Message::CollectedPaths {
+        generation: app.open_generation,
+        paths: vec![first],
+        replace: true,
+    });
+    app.apply(Message::WaveformReady {
+        path: app.queue.current().unwrap().path.clone(),
+        waveform: Some(crate::waveform::Waveform {
+            bins: vec![0.5; crate::waveform::WAVEFORM_BINS],
+            duration: Duration::from_secs(10),
+        }),
+    });
+    app.apply(Message::Scrub(0.5, true));
+    assert_eq!(
+        app.displayed_position(Duration::from_secs(10)),
+        Duration::from_secs(5)
+    );
+    app.apply(Message::CancelScrub);
+    assert_eq!(
+        app.displayed_position(Duration::from_secs(10)),
+        Duration::ZERO
+    );
+
+    // Advance open_generation as a replace open would; stale batch is dropped.
+    app.open_generation = app.open_generation.wrapping_add(1);
+    assert!(!app.apply(Message::CollectedPaths {
+        generation: app.open_generation.wrapping_sub(1),
+        paths: vec![stale],
+        replace: true,
+    }));
+    assert_eq!(app.queue.len(), 1);
 }

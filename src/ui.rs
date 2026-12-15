@@ -260,6 +260,9 @@ fn waveform_seek_bar(
             if !seekable {
                 return None;
             }
+            if matches!(touch.phase, Phase::Canceled) {
+                return Some(Message::CancelScrub);
+            }
             let width = touch.width.max(1.0);
             let share = (touch.x / width).clamp(0.0, 1.0);
             let held = matches!(touch.phase, Phase::Down | Phase::Moved);

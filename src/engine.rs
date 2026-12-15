@@ -27,6 +27,8 @@ const TARGET_BUFFER: Duration = Duration::from_millis(80);
 const POLL_INTERVAL: Duration = Duration::from_millis(12);
 const PCM_TAP_CAPACITY: usize = FFT_SIZE * 2;
 const PLAYBACK_NAME: &str = "Pulse";
+/// Skip isolated corrupt frames while stopping hangs on malformed files.
+const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
 
 /// Events sent from the playback worker to the UI thread.
 #[derive(Debug, Clone)]
@@ -551,6 +553,27 @@ fn seek_track(state: &mut WorkerState, shared: &EngineShared, position: Duration
 }
 
 fn pump_audio(state: &mut WorkerState, shared: &EngineShared, on_event: &impl Fn(EngineEvent)) {
+    let alive = state.output.as_ref().is_some_and(AudioOutput::is_alive);
+    if !alive {
+        let Some(audio) = &state.audio else {
+            set_worker_playing(state, shared, false);
+            return;
+        };
+        let (rate, channels) = (audio.sample_rate(), audio.channels());
+        if let Err(message) = state.ensure_output(rate, channels, !state.playing) {
+            set_worker_playing(state, shared, false);
+            on_event(EngineEvent::Error {
+                generation: state.generation,
+                message,
+            });
+            return;
+        }
+        let resumed = Duration::from_millis(shared.position_ms.load(Ordering::Acquire));
+        if let Some(output) = state.output.as_ref() {
+            output.reset(resumed);
+            output.set_paused(!state.playing);
+        }
+    }
     let Some(output) = state.output.as_ref() else {
         return;
     };
@@ -593,6 +616,7 @@ fn refill_pending_pcm(
     shared: &EngineShared,
     on_event: &impl Fn(EngineEvent),
 ) -> bool {
+    let mut consecutive_errors = 0_usize;
     loop {
         let Some(audio) = &mut state.audio else {
             return false;
@@ -608,8 +632,18 @@ fn refill_pending_pcm(
                 return true;
             }
             Err(DecodeError::Media(meridian_media::audio::AudioError::Symphonia(
-                symphonia::core::errors::Error::DecodeError(_),
-            ))) => {}
+                symphonia::core::errors::Error::DecodeError(msg),
+            ))) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    set_worker_playing(state, shared, false);
+                    on_event(EngineEvent::Error {
+                        generation: state.generation,
+                        message: msg.to_owned(),
+                    });
+                    return false;
+                }
+            }
             Err(error) => {
                 set_worker_playing(state, shared, false);
                 on_event(EngineEvent::Error {

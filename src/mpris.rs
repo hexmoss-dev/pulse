@@ -285,7 +285,7 @@ impl RootIface {
     #[zbus(property)]
     #[expect(clippy::unused_self, reason = "zbus::interface requires &self")]
     fn can_raise(&self) -> bool {
-        true
+        false
     }
 
     #[zbus(property)]
@@ -324,6 +324,7 @@ impl RootIface {
             "audio/opus",
             "audio/mp4",
             "audio/aac",
+            "audio/x-aac",
             "audio/x-wav",
             "audio/wav",
             "audio/x-matroska",

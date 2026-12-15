@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -39,9 +40,10 @@ pub fn path_of(argument: &str) -> Option<PathBuf> {
 /// Expands a list of files and folders into naturally ordered audio file paths.
 pub fn collect_audio_paths(inputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut collected = Vec::new();
+    let mut visited_dirs = HashSet::new();
     for input in inputs {
         if input.is_dir() {
-            collect_dir(input, 0, &mut collected);
+            collect_dir(input, 0, &mut visited_dirs, &mut collected);
         } else if input.is_file() && is_audio_file(input) {
             collected.push(input.clone());
         }
@@ -49,8 +51,30 @@ pub fn collect_audio_paths(inputs: &[PathBuf]) -> Vec<PathBuf> {
     collected
 }
 
-fn collect_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_identity(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok()
+}
+
+#[cfg(unix)]
+type DirKey = (u64, u64);
+#[cfg(not(unix))]
+type DirKey = PathBuf;
+
+fn collect_dir(dir: &Path, depth: usize, visited: &mut HashSet<DirKey>, out: &mut Vec<PathBuf>) {
     if depth > MAX_FOLDER_DEPTH {
+        return;
+    }
+    if let Some(key) = dir_identity(dir)
+        && !visited.insert(key)
+    {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -70,7 +94,7 @@ fn collect_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     subdirs.sort_by(|left, right| natural_path_cmp(left, right));
     out.extend(files);
     for subdir in subdirs {
-        collect_dir(&subdir, depth + 1, out);
+        collect_dir(&subdir, depth + 1, visited, out);
     }
 }
 
@@ -208,5 +232,18 @@ mod tests {
             stable_hash(b"/music/track.flac")
         );
         assert_ne!(stable_hash(b"/music/a.flac"), stable_hash(b"/music/b.flac"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_audio_paths_avoids_symlink_loop_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("album");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("01.flac"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path(), sub.join("loop")).unwrap();
+
+        let paths = collect_audio_paths(&[dir.path().to_path_buf()]);
+        assert_eq!(paths.len(), 1, "symlink cycle duplicated tracks: {paths:?}");
     }
 }
