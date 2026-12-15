@@ -43,8 +43,8 @@ const VOLUME_STEP: f32 = 0.05;
 const QUEUE_PANEL_MIN: f32 = 280.0;
 const QUEUE_PANEL_MAX: f32 = 380.0;
 const COMPACT_PAGE_WIDTH_MAX: f32 = 420.0;
-const COMPACT_PAGE_HEIGHT_MAX: f32 = 510.0;
-const ULTRA_COMPACT_PAGE_HEIGHT_MAX: f32 = 320.0;
+const COMPACT_PAGE_HEIGHT_MAX: f32 = 540.0;
+const ULTRA_COMPACT_PAGE_HEIGHT_MAX: f32 = 340.0;
 const META_BATCH_SIZE: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,15 +86,6 @@ impl StageLayout {
             compact_width,
             height_tier,
         }
-    }
-
-    pub fn from_context(cx: &Context) -> Self {
-        let Some((width, height)) = cx.size() else {
-            return Self::default();
-        };
-        let page_height =
-            (height - meridian_toolkit::toolbar_height(cx.style().corner_scale)).max(0.0);
-        Self::from_page_size(width, page_height)
     }
 }
 
@@ -241,6 +232,9 @@ pub struct Pulse {
     pub(crate) muted: bool,
     pub(crate) drop_state: DropState,
     pub(crate) layout: Option<StageLayout>,
+    stage_width: Option<f32>,
+    window_height: Option<f32>,
+    toolbar_height: Cell<f32>,
     status: PlaybackStatus,
     scrubbing: Option<f32>,
     displayed_second: u64,
@@ -319,6 +313,9 @@ impl Pulse {
             muted: false,
             drop_state: DropState::Idle,
             layout: None,
+            stage_width: None,
+            window_height: None,
+            toolbar_height: Cell::new(meridian_toolkit::toolbar_height(1.0)),
             status: PlaybackStatus::Stopped,
             scrubbing: None,
             displayed_second: 0,
@@ -805,20 +802,8 @@ impl Pulse {
                 self.sender.toast(tr!("toast-queue-cleared"));
             }
             Message::ToggleQueue => self.queue_open = !self.queue_open,
-            Message::StageSized(width, height) => {
-                let next_layout = StageLayout::from_page_size(width, height);
-                if self.layout == Some(next_layout) {
-                    return false;
-                }
-                self.layout = Some(next_layout);
-            }
-            Message::WindowChanged(geometry) => {
-                let was = self.suspended.replace(geometry.state.suspended);
-                if was != geometry.state.suspended {
-                    self.update_spectrum_driver();
-                }
-                return false;
-            }
+            Message::StageSized(width, height) => return self.apply_stage_sized(width, height),
+            Message::WindowChanged(geometry) => return self.apply_window_changed(&geometry),
             Message::CloseRequested => {
                 self.persist_state_sync();
                 self.sender.close();
@@ -1200,8 +1185,67 @@ impl Pulse {
         self.sync_mpris();
     }
 
+    fn apply_stage_sized(&mut self, width: f32, height: f32) -> bool {
+        if width.is_finite() && width > 0.0 {
+            self.stage_width = Some(width);
+        }
+        let page_height = self.window_height.map_or(height, |window_h| {
+            (window_h - self.toolbar_height.get()).max(0.0)
+        });
+        self.update_layout(width, page_height)
+    }
+
+    fn apply_window_changed(&mut self, geometry: &WindowGeometry) -> bool {
+        let was = self.suspended.replace(geometry.state.suspended);
+        if was != geometry.state.suspended {
+            self.update_spectrum_driver();
+        }
+        if !geometry.height.is_finite() || geometry.height <= 0.0 {
+            return false;
+        }
+        self.window_height = Some(geometry.height);
+        if geometry.width.is_finite() && geometry.width > 0.0 {
+            self.stage_width = Some(if self.queue_open {
+                self.stage_width
+                    .map_or(geometry.width, |w| w.min(geometry.width))
+            } else {
+                geometry.width
+            });
+        }
+        let width = self.stage_width.unwrap_or(geometry.width);
+        let page_height = (geometry.height - self.toolbar_height.get()).max(0.0);
+        self.update_layout(width, page_height)
+    }
+
+    fn update_layout(&mut self, width: f32, page_height: f32) -> bool {
+        let next_layout = StageLayout::from_page_size(width, page_height);
+        if self.layout == Some(next_layout) {
+            return false;
+        }
+        self.layout = Some(next_layout);
+        true
+    }
+
     pub(crate) fn resolved_layout(&self, cx: &Context) -> StageLayout {
-        self.layout.unwrap_or_else(|| StageLayout::from_context(cx))
+        let toolbar_h = meridian_toolkit::toolbar_height(cx.style().corner_scale);
+        self.toolbar_height.set(toolbar_h);
+        let window_size = cx.size();
+        let window_h = window_size.map(|(_, h)| h).or(self.window_height);
+        let width = match (self.stage_width, window_size) {
+            (Some(stage_w), Some((win_w, _))) => stage_w.min(win_w),
+            (Some(stage_w), None) => stage_w,
+            (None, Some((win_w, _))) => win_w,
+            (None, None) => return self.layout.unwrap_or_default(),
+        };
+        if let Some(height) = window_h {
+            let page_height = (height - toolbar_h).max(0.0);
+            StageLayout::from_page_size(width, page_height)
+        } else {
+            StageLayout {
+                compact_width: width.is_finite() && width > 0.0 && width < COMPACT_PAGE_WIDTH_MAX,
+                height_tier: self.layout.map_or(HeightTier::Regular, |l| l.height_tier),
+            }
+        }
     }
 
     fn page(&self, cx: &Context) -> Page<Message> {

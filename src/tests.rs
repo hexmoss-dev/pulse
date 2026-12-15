@@ -518,6 +518,109 @@ fn minimum_window_and_mid_height_keep_all_controls_visible() {
 }
 
 #[test]
+fn shrinking_from_regular_window_to_compact_keeps_all_controls_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-shrink.wav", 2);
+
+    let mut driver = new_driver_sized(dir.path(), 900.0, 620.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track placed at regular size", |d| {
+        d.with(|p| {
+            p.queue.len() == 1
+                && p.test_places.contains_key("transport")
+                && p.test_places.contains_key("volume")
+        })
+    });
+    driver.settle();
+    assert_eq!(
+        driver.with(|p| p.layout.map(|l| l.height_tier)),
+        Some(crate::HeightTier::Regular),
+        "900x620 should start in Regular tier"
+    );
+
+    for (w, h, expected_tier) in [
+        (360.0_f32, 420.0_f32, crate::HeightTier::Compact),
+        (360.0, 520.0, crate::HeightTier::Compact),
+        (360.0, 340.0, crate::HeightTier::UltraCompact),
+        (900.0, 620.0, crate::HeightTier::Regular),
+    ] {
+        driver.resize(w, h);
+        driver.settle();
+        let tier = driver.with(|p| p.layout.map(|l| l.height_tier));
+        assert_eq!(
+            tier,
+            Some(expected_tier),
+            "expected {expected_tier:?} after resizing to {w}x{h}, got {tier:?}"
+        );
+        let transport = driver.with(|p| p.test_places["transport"]);
+        let volume = driver.with(|p| p.test_places["volume"]);
+        assert!(
+            transport.y >= 44.0 && transport.y + transport.height <= h,
+            "transport clipped at {w}x{h}: {transport:?}"
+        );
+        assert!(
+            volume.y >= 44.0 && volume.y + volume.height <= h,
+            "volume clipped at {w}x{h}: {volume:?}"
+        );
+    }
+}
+
+#[test]
+fn window_height_overrides_inflated_stage_size_and_clamps_width_with_queue_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = new_driver(dir.path());
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state-shrink.json"),
+        dir.path().join("cache-shrink"),
+    );
+
+    // When shrinking from Regular under touch density, the inner page child's
+    // minimum height stays above the tier threshold, so StageSized reports an
+    // inflated height. HeightTier must follow the window height from
+    // WindowChanged and Context without latching in Regular.
+    app.apply(Message::WindowChanged(WindowGeometry::new(900.0, 620.0)));
+    app.apply(Message::StageSized(900.0, 570.0));
+    assert_eq!(
+        app.layout.map(|l| l.height_tier),
+        Some(crate::HeightTier::Regular)
+    );
+    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(360.0, 420.0))));
+    assert_eq!(
+        app.layout.map(|l| l.height_tier),
+        Some(crate::HeightTier::Compact)
+    );
+    app.apply(Message::StageSized(360.0, 520.0));
+    assert_eq!(
+        app.layout.map(|l| l.height_tier),
+        Some(crate::HeightTier::Compact)
+    );
+    assert!(app.layout.is_some_and(|l| l.compact_width));
+
+    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(360.0, 340.0))));
+    assert_eq!(
+        app.layout.map(|l| l.height_tier),
+        Some(crate::HeightTier::UltraCompact)
+    );
+    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(900.0, 620.0))));
+    assert_eq!(
+        app.layout.map(|l| l.height_tier),
+        Some(crate::HeightTier::Regular)
+    );
+
+    // Shrinking a wide window while the queue is open must clamp stage_width
+    // immediately so compact_width updates without waiting for StageSized.
+    app.queue_open = true;
+    app.apply(Message::StageSized(580.0, 570.0));
+    assert!(app.layout.is_some_and(|l| !l.compact_width));
+    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(380.0, 620.0))));
+    assert!(app.layout.is_some_and(|l| l.compact_width));
+}
+
+#[test]
 fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
     let dir = tempfile::tempdir().unwrap();
     let mut driver = new_driver_sized(dir.path(), 900.0, 500.0);
