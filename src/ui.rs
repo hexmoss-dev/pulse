@@ -426,20 +426,28 @@ pub fn queue_panel(pulse: &Pulse) -> View<Message> {
     .spacing(8.0)
     .align(Align::Fill, Align::Center);
 
-    let total = pulse.queue.len();
-    let current_id = pulse.queue.current().map(|item| item.id);
-    let rows: Vec<(u64, View<Message>)> = pulse
-        .queue
-        .items()
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let active = current_id == Some(item.id);
-            (item.id, queue_row(item, idx, total, active))
-        })
-        .collect();
-
-    let list_view = pulse.reorder.card(0, rows, Message::QueueReorder);
+    let list_body: View<Message> = if pulse.queue.is_empty() {
+        empty_state("audio-x-generic-symbolic", tr!("empty-queue-title"))
+            .description(tr!("queue-empty-description"))
+            .center()
+            .expand()
+            .into()
+    } else {
+        let total = pulse.queue.len();
+        let current_id = pulse.queue.current().map(|item| item.id);
+        let rows: Vec<(u64, View<Message>)> = pulse
+            .queue
+            .items()
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let active = current_id == Some(item.id);
+                (item.id, queue_row(item, idx, total, active))
+            })
+            .collect();
+        let list_view = pulse.reorder.card(0, rows, Message::QueueReorder);
+        scroll(Axis::Down, list_view).expand().into()
+    };
 
     let footer = col![
         button(tr!("action-add-files"))
@@ -453,13 +461,15 @@ pub fn queue_panel(pulse: &Pulse) -> View<Message> {
     ]
     .spacing(8.0)
     .align(Align::Fill, Align::Start);
+    #[cfg(test)]
+    let footer = footer.on_placed(|at| Message::TestPlaced("queue-footer", at));
 
-    let content = col![header, list_view, footer]
+    col![header, list_body, footer]
         .spacing(12.0)
-        .align(Align::Fill, Align::Start)
-        .margin(Insets::all(PANEL_PADDING));
-
-    scroll(Axis::Down, content).expand().into()
+        .align(Align::Fill, Align::Fill)
+        .margin(Insets::all(PANEL_PADDING))
+        .expand()
+        .into()
 }
 
 /// Renders one row of the queue (also reused by `Reorder::lifted` during drags).
@@ -485,9 +495,7 @@ pub fn queue_row(item: &QueueItem, index: usize, total: usize, active: bool) -> 
             .align(Align::Start, Align::Center),
     ]
     .spacing(2.0)
-    .expand_width()
-    .on_press(Message::SelectTrack(item.id))
-    .cursor(Cursor::Pointer);
+    .expand_width();
 
     let duration_view = item.duration.map(|dur| {
         label(format_duration(dur))
@@ -495,10 +503,23 @@ pub fn queue_row(item: &QueueItem, index: usize, total: usize, active: bool) -> 
             .opacity(style::DIM)
     });
 
+    let mut select_area = row![text_col, ..duration_view]
+        .spacing(8.0)
+        .expand_width()
+        .align(Align::Fill, Align::Center)
+        .accessible_name(item.title.clone())
+        .on_press(Message::SelectTrack(item.id))
+        .cursor(Cursor::Pointer);
+    if index > 0 {
+        select_area = select_area.shortcut("<Alt>Up", Message::MoveTrack(item.id, -1));
+    }
+    if index + 1 < total {
+        select_area = select_area.shortcut("<Alt>Down", Message::MoveTrack(item.id, 1));
+    }
+
     let mut row_view = row![
         drag_handle(),
-        text_col,
-        ..duration_view,
+        select_area,
         queue_row_actions(item.id, index, total),
     ]
     .spacing(4.0)

@@ -48,8 +48,8 @@
   <releases>
     <release version="0.1.0" date="2026-12-13">
       <description>
-        <p>First standalone release of Pulse for the Meridian desktop on meridian-toolkit 0.2.1 with PipeWire audio playback, cached whole-track waveform seeking, live GPU spectrum bars, persistent playback queue, cover art and tag reading, MPRIS2 controls, and English and Ukrainian localization.</p>
-        <p xml:lang="uk">Перший окремий випуск Pulse для робочого столу Meridian на базі meridian-toolkit 0.2.1 із відтворенням через PipeWire, кешованою хвильовою шкалою перемотування, живим спектром на GPU, збереженням черги, читанням тегів і обкладинок, керуванням через MPRIS2 та українською й англійською локалізацією.</p>
+        <p>First standalone release of Pulse for the Meridian desktop on meridian-toolkit 0.3.0 with PipeWire audio playback, cached whole-track waveform seeking, live GPU spectrum bars, persistent playback queue, cover art and tag reading, MPRIS2 controls, and English and Ukrainian localization.</p>
+        <p xml:lang="uk">Перший окремий випуск Pulse для робочого столу Meridian на базі meridian-toolkit 0.3.0 із відтворенням через PipeWire, кешованою хвильовою шкалою перемотування, живим спектром на GPU, збереженням черги, читанням тегів і обкладинок, керуванням через MPRIS2 та українською й англійською локалізацією.</p>
       </description>
     </release>
   </releases>

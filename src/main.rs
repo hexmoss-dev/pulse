@@ -1260,7 +1260,7 @@ impl Pulse {
             pair(tr!("shortcut-volume-down"), &["Down"]),
             pair(tr!("action-mute"), &["m"]),
             pair(tr!("action-shuffle"), &["s"]),
-            pair(tr!("action-repeat-queue"), &["r"]),
+            pair(tr!("shortcut-cycle-repeat"), &["r"]),
         ];
         let queue_keys = vec![
             pair(tr!("action-open-files"), &["<Control>o"]),
@@ -1268,10 +1268,16 @@ impl Pulse {
             pair(tr!("shortcut-toggle-queue"), &["F8"]),
             pair(tr!("action-clear-queue"), &["<Control>l"]),
         ];
-        vec![ShortcutSection {
-            title: "Pulse".to_owned(),
-            shortcuts: [playback, queue_keys].concat(),
-        }]
+        vec![
+            ShortcutSection {
+                title: tr!("shortcut-section-playback"),
+                shortcuts: playback,
+            },
+            ShortcutSection {
+                title: tr!("shortcut-section-queue"),
+                shortcuts: queue_keys,
+            },
+        ]
     }
 }
 
@@ -1307,12 +1313,17 @@ impl App for Pulse {
         });
         let seek_secs = i64::try_from(SEEK_STEP.as_secs()).unwrap_or(5);
 
+        let queue_label = if self.queue_open {
+            tr!("action-hide-queue")
+        } else {
+            tr!("action-show-queue")
+        };
         Body::page(self.page(cx))
             .window_title(window_title)
             .menu(self.menu())
             .shortcuts(Self::shortcuts())
             .info(ui::queue_panel(self))
-            .info_label(tr!("action-show-queue"))
+            .info_label(queue_label)
             .info_width(QUEUE_PANEL_MIN, QUEUE_PANEL_MAX)
             .info_open(self.queue_open, Message::ToggleQueue)
             .over(lifted)

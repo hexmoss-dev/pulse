@@ -7,6 +7,7 @@ window-title = { $title } — Pulse
 
 empty-queue-title = Черга порожня
 empty-queue-description = Відкрийте аудіофайли чи теки або перетягніть їх сюди, щоб слухати.
+queue-empty-description = Відкриті або додані треки з'являться тут.
 
 action-open-files = Відкрити файли…
 action-open-folder = Відкрити теку…
@@ -15,6 +16,7 @@ action-add-folder = Додати теку…
 action-clear-queue = Очистити чергу
 action-toggle-queue = Черга
 action-show-queue = Показати чергу
+action-hide-queue = Сховати чергу
 action-track-actions = Дії з треком
 action-play = Відтворити
 action-pause = Пауза
@@ -48,11 +50,14 @@ spectrum-accessible-name = Спектр аудіо в реальному час�
 volume-accessible-name = Гучність
 unknown-artist = Невідомий виконавець
 
+shortcut-section-playback = Відтворення
+shortcut-section-queue = Черга
 shortcut-play-pause = Відтворити / пауза
 shortcut-seek-forward = Перемотати вперед
 shortcut-seek-backward = Перемотати назад
 shortcut-volume-up = Збільшити гучність
 shortcut-volume-down = Зменшити гучність
+shortcut-cycle-repeat = Змінити режим повтору
 shortcut-toggle-queue = Показати / сховати чергу
 
 toast-no-audio-found = Підтримуваних аудіофайлів не знайдено

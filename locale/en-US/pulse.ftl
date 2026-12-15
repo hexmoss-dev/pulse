@@ -3,10 +3,11 @@
 translator-credits = translator-credits
 about-summary = Play audio
 
-window-title = { $title } - Pulse
+window-title = { $title } — Pulse
 
 empty-queue-title = No Audio Queued
 empty-queue-description = Open audio files or folders, or drop them here to listen.
+queue-empty-description = Tracks you open or add appear here.
 
 action-open-files = Open Files…
 action-open-folder = Open Folder…
@@ -15,6 +16,7 @@ action-add-folder = Add Folder…
 action-clear-queue = Clear Queue
 action-toggle-queue = Queue
 action-show-queue = Show Queue
+action-hide-queue = Hide Queue
 action-track-actions = Track Actions
 action-play = Play
 action-pause = Pause
@@ -46,11 +48,14 @@ spectrum-accessible-name = Live audio spectrum
 volume-accessible-name = Volume
 unknown-artist = Unknown Artist
 
+shortcut-section-playback = Playback
+shortcut-section-queue = Queue
 shortcut-play-pause = Play / Pause
 shortcut-seek-forward = Seek Forward
 shortcut-seek-backward = Seek Backward
 shortcut-volume-up = Volume Up
 shortcut-volume-down = Volume Down
+shortcut-cycle-repeat = Cycle Repeat Mode
 shortcut-toggle-queue = Show / Hide Queue
 
 toast-no-audio-found = No supported audio files found

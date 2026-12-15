@@ -516,3 +516,46 @@ fn minimum_window_and_mid_height_keep_all_controls_visible() {
         "docked queue on 700px window should activate compact page width"
     );
 }
+
+#[test]
+fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = new_driver_sized(dir.path(), 900.0, 500.0);
+
+    // Empty queue panel shows empty state copy and Hide Queue in window menu.
+    driver.press("Queue");
+    assert!(driver.shows("Tracks you open or add appear here."));
+    driver.press("Window Menu");
+    assert!(driver.shows("Hide Queue"), "{:?}", driver.texts());
+    driver.press("Hide Queue");
+    assert!(!driver.with(|p| p.queue_open));
+    driver.press("Window Menu");
+    assert!(driver.shows("Show Queue"), "{:?}", driver.texts());
+    driver.press("Show Queue");
+    assert!(driver.with(|p| p.queue_open));
+
+    // Many tracks still keep the Add Files/Folder footer pinned inside the window.
+    let paths: Vec<PathBuf> = (1..=30)
+        .map(|i| write_wav(dir.path(), &format!("{i:02}-track.wav"), 1))
+        .collect();
+    driver.send(Message::OpenPaths {
+        paths,
+        replace: true,
+    });
+    driver.run_until("30 tracks queued", |d| d.with(|p| p.queue.len() == 30));
+    driver.settle();
+    let footer = driver.with(|p| p.test_places["queue-footer"]);
+    assert!(
+        footer.y + footer.height <= 500.0,
+        "queue footer scrolled off bottom: {footer:?}"
+    );
+
+    // Focusing a queue row and pressing Alt+Up moves it up.
+    let first_two: Vec<u64> =
+        driver.with(|p| p.queue.items().iter().take(2).map(|item| item.id).collect());
+    driver.focus("02-track");
+    driver.shortcut("<Alt>Up");
+    let reordered: Vec<u64> =
+        driver.with(|p| p.queue.items().iter().take(2).map(|item| item.id).collect());
+    assert_eq!(reordered, [first_two[1], first_two[0]]);
+}
