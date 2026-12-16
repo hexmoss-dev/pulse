@@ -106,4 +106,4 @@ test -x %{buildroot}%{_bindir}/pulse
 %changelog
 * Sun Dec 13 2026 sachesi <xsachesi@pm.me> - 0.1.0-1
 - Initial standalone Fedora package for Pulse under io.github.meridian_de.pulse
-- Build with cargo-rpm-macros against Meridian 0.4.0 crates and Fluent catalogs
+- Build with cargo-rpm-macros against Meridian crates and Fluent catalogs
