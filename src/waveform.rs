@@ -171,8 +171,8 @@ impl BlockAccum {
                 }
             }
             2 => {
-                for frame in pcm.chunks_exact(2) {
-                    self.push_mono((frame[0] + frame[1]) * 0.5, blocks);
+                for &[l, r] in pcm.as_chunks::<2>().0 {
+                    self.push_mono(f32::midpoint(l, r), blocks);
                 }
             }
             _ => {

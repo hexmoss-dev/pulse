@@ -103,7 +103,13 @@ impl EngineShared {
 
         match channels {
             1 => tap.extend(slice.iter().copied()),
-            2 => tap.extend(slice.chunks_exact(2).map(|f| (f[0] + f[1]) * 0.5)),
+            2 => tap.extend(
+                slice
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[l, r]| f32::midpoint(l, r)),
+            ),
             _ => {
                 let inv = 1.0 / channels as f32;
                 tap.extend(

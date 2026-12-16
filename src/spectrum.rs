@@ -159,11 +159,11 @@ impl SpectrumAnalyzer {
             let a = z[k];
             let b = z[HALF_FFT - k];
             let even = Complex {
-                re: 0.5 * (a.re + b.re),
+                re: f32::midpoint(a.re, b.re),
                 im: 0.5 * (a.im - b.im),
             };
             let odd = Complex {
-                re: 0.5 * (a.im + b.im),
+                re: f32::midpoint(a.im, b.im),
                 im: 0.5 * (b.re - a.re),
             };
             let tw_odd = odd.mul(self.unpack_twiddles[k]);
