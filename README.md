@@ -1,63 +1,43 @@
 # Pulse
 
-The audio player of the Meridian desktop, written in Rust on `meridian-toolkit`
-and `meridian-media`.
+The audio player of the Meridian desktop, written in Rust on `meridian-toolkit` and `meridian-media`.
 
-Pulse plays a queue of audio files or folders opened from the file chooser, the
-command line, or drag-and-drop. It supports MP3, FLAC, Ogg Vorbis, Opus, AAC,
-ALAC, WAV, M4A, and Matroska audio through PipeWire without pulling video codec
-dependencies. Track title, artist, album, duration, and embedded cover art are
-read from file tags, falling back to the filename and a placeholder icon when
-absent.
+## What it does
 
-The whole track's waveform acts as the seek bar, decoded once in the background
-and cached on disk keyed by path, modification time, and size so reopening a
-track is immediate. Clicking or dragging anywhere along the waveform seeks to
-that position, with the played portion drawn in the accent color. Above the
-waveform, a live frequency spectrum updates in place on the GPU through the
-toolkit's `levels` view while playing and stops drawing when paused or hidden.
+- Plays MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, MP4 audio, Matroska, and WebM audio directly through PipeWire without video codec dependencies.
+- Opens audio files and folders from the command line, file chooser, or drag-and-drop, reading tags and embedded cover art.
+- Draws an interactive whole-track waveform seek bar decoded once in the background and cached on disk by path, modification time, and size.
+- Renders a live GPU frequency spectrum above the waveform while playing and stops drawing when paused or hidden.
+- Keeps a persistent playback queue with drag-and-drop and keyboard reordering, shuffle, and repeat modes across restarts.
+- Registers on the session bus as `org.mpris.MediaPlayer2.pulse` for desktop and lock screen media controls.
 
-The queue supports drag-and-drop reordering, removing tracks, clearing, shuffle,
-and repeat modes (off, repeat queue, repeat one), and persists across restarts
-along with the current track, position, and volume. Pulse registers on the
-session bus as `org.mpris.MediaPlayer2.pulse` so desktop media controls and the
-lock screen control playback and show cover art.
+> [!NOTE]
+> Pulse runs natively on Wayland and requires PipeWire and a Vulkan loader.
 
-## Keyboard shortcuts
+## Packages
 
-- `Space`: Play or pause
-- `Left` / `Right`: Seek backward or forward 5 seconds
-- `Ctrl+Left` / `Ctrl+Right`: Previous or next track
-- `Up` / `Down`: Raise or lower volume
-- `M`: Mute or unmute
-- `S`: Toggle shuffle
-- `R`: Cycle repeat mode
-- `Ctrl+O` / `Ctrl+Shift+O`: Open files or folder
-- `F8`: Show or hide the queue panel
-- `Ctrl+L`: Clear the queue
-
-## Installing
-
-On Fedora, install from the `sachesi/meridian` Copr repository:
+On Fedora, from [Copr](https://copr.fedorainfracloud.org/coprs/sachesi/meridian/):
 
     sudo dnf copr enable sachesi/meridian
     sudo dnf install pulse
 
-## Building from source
+Fedora packages and offline crate archives are also attached to each [release](https://github.com/meridian-de/pulse/releases).
+
+## Building
 
     just build
     sudo just install                   # prefix /usr/local
     just prefix=$HOME/.local build install
     just set-default                    # once, per user
 
-Building requires Rust 1.92 or newer, `just`, `gcc`, `clang-devel`, and
-development headers for `fontconfig`, `wayland-client`, `xkbcommon`,
-`libpipewire-0.3`, `libspa-0.2`, and `opus`. Running requires a Wayland session,
-PipeWire, and a Vulkan loader. `just run` starts the debug build without
-installing it, `just set-default` registers Pulse for all supported audio MIME
-types, and `just uninstall` removes what `install` put in place with the same
-prefix.
+Building requires Rust 1.92 or newer, `just`, `gcc`, `clang-devel`, `cmake`, and development packages for `fontconfig`, `wayland-client`, `xkbcommon`, `libpipewire-0.3`, `libspa-0.2`, and `opus`. [docs/installing.md](docs/installing.md) covers dependencies, staging with `DESTDIR`, and removal.
+
+## Documentation
+
+- [Installing](docs/installing.md)
+- [Using Pulse](docs/usage.md)
+- [Contributing](CONTRIBUTING.md)
 
 The interface is available in English and Ukrainian.
 
-Licensed under GPL-3.0-or-later.
+Pulse is free software under the GNU General Public License, version 3 or later; see [LICENSE](LICENSE).
