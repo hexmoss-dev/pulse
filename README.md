@@ -21,7 +21,7 @@ On Fedora, from [Copr](https://copr.fedorainfracloud.org/coprs/sachesi/meridian/
     sudo dnf copr enable sachesi/meridian
     sudo dnf install pulse
 
-Fedora packages and offline crate archives are also attached to each [release](https://github.com/meridian-de/pulse/releases).
+Vendored source archives and checksums are attached to each [release](https://github.com/meridian-de/pulse/releases).
 
 ## Building
 

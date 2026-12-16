@@ -7,7 +7,7 @@ Fedora 44, 45, and Rawhide, from the Copr project [sachesi/meridian](https://cop
     sudo dnf copr enable sachesi/meridian
     sudo dnf install pulse
 
-The Fedora RPM and vendored source archive are attached to each [release](https://github.com/meridian-de/pulse/releases).
+Vendored source archives and checksums are attached to each [release](https://github.com/meridian-de/pulse/releases).
 
 ## What you need
 

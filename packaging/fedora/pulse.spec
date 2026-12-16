@@ -96,7 +96,7 @@ test -x %{buildroot}%{_bindir}/pulse
 %license LICENSE
 %license LICENSE.dependencies
 %license cargo-vendor.txt
-%doc README.md
+%doc README.md docs
 %{_bindir}/pulse
 %{_datadir}/applications/%{app_id}.desktop
 %{_metainfodir}/%{app_id}.metainfo.xml
