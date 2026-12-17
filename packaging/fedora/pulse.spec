@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -137,6 +137,9 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.1.2-1
+- Release 0.1.2 against meridian-toolkit and meridian-media 0.6.0 crates
+
 * Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.1.1-1
 - Release 0.1.1: skip discarded pre-target audio frames during seek and resume
 
