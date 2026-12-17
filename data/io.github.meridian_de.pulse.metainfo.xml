@@ -30,8 +30,8 @@
     <name xml:lang="uk">sachesi</name>
   </developer>
   <branding>
-    <color type="primary" scheme_preference="light">#cde6ec</color>
-    <color type="primary" scheme_preference="dark">#1f4959</color>
+    <color type="primary" scheme_preference="light">#ebd8df</color>
+    <color type="primary" scheme_preference="dark">#7e475c</color>
   </branding>
   <content_rating type="oars-1.1"/>
   <provides>
@@ -46,7 +46,7 @@
     <control>touch</control>
   </supports>
   <releases>
-    <release version="0.1.0" date="2026-12-13">
+    <release version="0.1.0" date="2026-12-17">
       <description>
         <p>First standalone release of Pulse for the Meridian desktop with PipeWire audio playback, cached whole-track waveform seeking, live GPU spectrum bars, persistent playback queue, cover art and tag reading, MPRIS2 controls, and English and Ukrainian localization.</p>
         <p xml:lang="uk">Перший окремий випуск Pulse для робочого столу Meridian із відтворенням через PipeWire, кешованою хвильовою шкалою перемотування, живим спектром на GPU, збереженням черги, читанням тегів і обкладинок, керуванням через MPRIS2 та українською й англійською локалізацією.</p>
