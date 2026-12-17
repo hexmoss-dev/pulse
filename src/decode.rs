@@ -197,6 +197,7 @@ impl OpusStream {
             let packet = match self.format.next_packet() {
                 Ok(packet) => packet,
                 Err(SymphoniaError::IoError(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.seek_target = None;
                     return Ok(None);
                 }
                 Err(err) => return Err(DecodeError::Container(err)),
@@ -206,14 +207,24 @@ impl OpusStream {
             }
             let start = out.len();
             self.decoder.decode(packet.buf(), out)?;
+            if out.len() == start {
+                continue;
+            }
             let pts = time_to_duration(self.time_base, packet.ts());
-            return Ok(Some(self.trim_to_seek_target(pts, start, out)));
+            if let Some(kept) = self.trim_to_seek_target(pts, start, out) {
+                return Ok(Some(kept));
+            }
         }
     }
 
-    fn trim_to_seek_target(&mut self, pts: Duration, start: usize, out: &mut Vec<f32>) -> Duration {
+    fn trim_to_seek_target(
+        &mut self,
+        pts: Duration,
+        start: usize,
+        out: &mut Vec<f32>,
+    ) -> Option<Duration> {
         let Some(target) = self.seek_target.take() else {
-            return pts;
+            return Some(pts);
         };
         let early = target.saturating_sub(pts);
         let rate = f64::from(self.decoder.sample_rate());
@@ -223,10 +234,10 @@ impl OpusStream {
         if samples >= out.len() - start {
             out.truncate(start);
             self.seek_target = Some(target);
-            return target;
+            return None;
         }
         out.drain(start..start + samples);
-        pts.max(target)
+        Some(pts.max(target))
     }
 }
 
@@ -248,7 +259,99 @@ fn symphonia_time_to_duration(time: Time) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
+    use symphonia::core::{
+        formats::{Cue, Packet, SeekedTo, Track},
+        meta::{Metadata, MetadataLog},
+    };
+
     use super::*;
+
+    /// RFC 6716 20 ms fullband mono Opus silence frame (960 samples at 48 kHz).
+    const OPUS_SILENT_20MS: [u8; 3] = [0xf8, 0xff, 0xfe];
+
+    struct StubReader {
+        packets: VecDeque<Packet>,
+        tracks: Vec<Track>,
+        cues: Vec<Cue>,
+        metadata: MetadataLog,
+    }
+
+    impl StubReader {
+        fn new(packets: Vec<Packet>) -> Self {
+            Self {
+                packets: packets.into(),
+                tracks: Vec::new(),
+                cues: Vec::new(),
+                metadata: MetadataLog::default(),
+            }
+        }
+    }
+
+    impl FormatReader for StubReader {
+        fn try_new(
+            _source: MediaSourceStream,
+            _options: &FormatOptions,
+        ) -> symphonia::core::errors::Result<Self> {
+            Err(SymphoniaError::Unsupported("stub reader"))
+        }
+
+        fn cues(&self) -> &[Cue] {
+            &self.cues
+        }
+
+        fn metadata(&mut self) -> Metadata<'_> {
+            self.metadata.metadata()
+        }
+
+        fn seek(
+            &mut self,
+            _mode: SeekMode,
+            _to: SeekTo,
+        ) -> symphonia::core::errors::Result<SeekedTo> {
+            Err(SymphoniaError::Unsupported("stub reader"))
+        }
+
+        fn tracks(&self) -> &[Track] {
+            &self.tracks
+        }
+
+        fn next_packet(&mut self) -> symphonia::core::errors::Result<Packet> {
+            self.packets.pop_front().ok_or_else(|| {
+                SymphoniaError::IoError(io::Error::new(io::ErrorKind::UnexpectedEof, "eof"))
+            })
+        }
+
+        fn into_inner(self: Box<Self>) -> MediaSourceStream {
+            unreachable!("stub reader has no media source")
+        }
+    }
+
+    fn opus_stream(
+        packets: Vec<Packet>,
+        pre_skip: u16,
+        seek_target: Option<Duration>,
+    ) -> OpusStream {
+        let track = AudioTrack {
+            codec: AudioCodec::Opus,
+            sample_rate: OPUS_RATE,
+            channels: 1,
+            pre_skip,
+            timescale: OPUS_RATE,
+            samples: Vec::new(),
+            language: None,
+            title: None,
+        };
+        OpusStream {
+            format: Box::new(StubReader::new(packets)),
+            decoder: AudioDecoder::open(&track).expect("opus decoder opens"),
+            track_id: 1,
+            time_base: TimeBase::new(1, OPUS_RATE),
+            duration: None,
+            seek_target,
+        }
+    }
 
     #[test]
     fn time_to_duration_guards_invalid_timebase_and_non_finite_fraction() {
@@ -268,5 +371,50 @@ mod tests {
             time_to_duration(TimeBase::new(1, 48_000), 72_000),
             Duration::from_millis(1500)
         );
+    }
+
+    #[test]
+    fn opus_decode_next_skips_pre_target_packets_in_one_call() {
+        let packets = vec![
+            Packet::new_from_slice(1, 0, 960, &OPUS_SILENT_20MS),
+            Packet::new_from_slice(1, 960, 960, &OPUS_SILENT_20MS),
+            Packet::new_from_slice(1, 1920, 960, &OPUS_SILENT_20MS),
+        ];
+        let target = Duration::from_millis(50);
+        let mut stream = opus_stream(packets, 0, Some(target));
+        let mut pcm = Vec::new();
+
+        let pts = stream.decode_next(&mut pcm).expect("decodes");
+        assert_eq!(pts, Some(target));
+        assert_eq!(pcm.len(), 480);
+        assert_eq!(stream.decode_next(&mut pcm).expect("eof"), None);
+    }
+
+    #[test]
+    fn opus_decode_next_skips_pre_skip_zero_sample_packet() {
+        let packets = vec![
+            Packet::new_from_slice(1, 0, 960, &OPUS_SILENT_20MS),
+            Packet::new_from_slice(1, 960, 960, &OPUS_SILENT_20MS),
+        ];
+        let mut stream = opus_stream(packets, 960, None);
+        let mut pcm = Vec::new();
+
+        let pts = stream.decode_next(&mut pcm).expect("decodes");
+        assert_eq!(pts, Some(Duration::from_millis(20)));
+        assert_eq!(pcm.len(), 960);
+    }
+
+    #[test]
+    fn opus_decode_next_reaches_eof_when_all_packets_precede_target() {
+        let packets = vec![
+            Packet::new_from_slice(1, 0, 960, &OPUS_SILENT_20MS),
+            Packet::new_from_slice(1, 960, 960, &OPUS_SILENT_20MS),
+        ];
+        let mut stream = opus_stream(packets, 0, Some(Duration::from_millis(50)));
+        let mut pcm = Vec::new();
+
+        assert_eq!(stream.decode_next(&mut pcm).expect("eof"), None);
+        assert_eq!(pcm, [] as [f32; 0]);
+        assert_eq!(stream.seek_target, None);
     }
 }
