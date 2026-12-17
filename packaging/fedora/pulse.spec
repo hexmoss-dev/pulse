@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -137,6 +137,9 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.1.1-1
+- Release 0.1.1: skip discarded pre-target audio frames during seek and resume
+
 * Thu Dec 17 2026 sachesi <xsachesi@pm.me> - 0.1.0-1
 - Initial standalone Fedora package for Pulse under io.github.meridian_de.pulse
 - Build with cargo-rpm-macros against Meridian crates and Fluent catalogs
