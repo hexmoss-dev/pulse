@@ -20,6 +20,9 @@ updates:
     commit-message:
       prefix: build
     ignore:
+      # meridian-media 0.5 depends on symphonia 0.5 and exposes its types.
+      - dependency-name: symphonia
+        versions: [">=0.6"]
       # 6 drops the blocking interface Pulse's MPRIS thread uses and pulls in tokio.
       - dependency-name: zbus
         versions: [">=6"]
