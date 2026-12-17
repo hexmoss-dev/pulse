@@ -2,6 +2,8 @@
 
 The audio player of the Meridian desktop, written in Rust on `meridian-toolkit` and `meridian-media`.
 
+![Pulse playing a track with embedded cover art, whole-track waveform seek bar, and playback controls](data/screenshots/player.png)
+
 ## What it does
 
 - Plays MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, MP4 audio, Matroska, and WebM audio directly through PipeWire without video codec dependencies.
