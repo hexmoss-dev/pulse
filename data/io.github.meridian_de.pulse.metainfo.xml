@@ -63,6 +63,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.2" date="2026-12-17">
+      <description>
+        <p>Built against desktop toolkit and media libraries 0.6.0 with refreshed window rendering, widget styling, and layout behavior.</p>
+        <p xml:lang="uk">Зібрано з бібліотеками набору інструментів робочого столу та медіа 0.6.0 з оновленим відтворенням вікон, оформленням віджетів і компонуванням.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-17">
       <description>
         <p>Seeking or resuming playback in MP3, Ogg, Matroska, and Opus files now starts playing from the requested position without brief stalls on skipped pre-target audio frames.</p>
