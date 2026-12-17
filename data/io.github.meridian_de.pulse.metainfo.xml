@@ -63,6 +63,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.1" date="2026-12-17">
+      <description>
+        <p>Seeking or resuming playback in MP3, Ogg, Matroska, and Opus files now starts playing from the requested position without brief stalls on skipped pre-target audio frames.</p>
+        <p xml:lang="uk">Перемотування та відновлення відтворення у файлах MP3, Ogg, Matroska й Opus тепер починають відтворення з вибраної позиції без коротких затримок на пропущених попередніх аудіокадрах.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-17">
       <description>
         <p>First standalone release of Pulse for the Meridian desktop with PipeWire audio playback, cached whole-track waveform seeking, live GPU spectrum bars, persistent playback queue, cover art and tag reading, MPRIS2 controls, and English and Ukrainian localization.</p>
