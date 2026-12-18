@@ -63,6 +63,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.1.3" date="2026-12-18">
+      <description>
+        <p>MPRIS clients can raise the Pulse window, and active queue, shuffle, and repeat toggles show soft accent styling and toggled accessibility state on meridian-toolkit and meridian-media 0.6.1.</p>
+        <p xml:lang="uk">Клієнти MPRIS можуть виводити вікно Pulse на передній план, а активні перемикачі черги, перемішування й повтору мають м'яке акцентне підсвічування та стан перемикача доступності на базі meridian-toolkit і meridian-media 0.6.1.</p>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-17">
       <description>
         <p>Built against desktop toolkit and media libraries 0.6.0 with refreshed window rendering, widget styling, and layout behavior.</p>
