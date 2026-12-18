@@ -1259,6 +1259,7 @@ impl Pulse {
             )
             .action(
                 icon_button("sidebar-show-right-symbolic", tr!("action-toggle-queue"))
+                    .active(self.queue_open)
                     .on_press(Message::ToggleQueue),
             )
     }

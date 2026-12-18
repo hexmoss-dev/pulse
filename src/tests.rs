@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use meridian_toolkit::{OpenTarget, WindowGeometry, WindowState, testing::AppDriver};
+use meridian_toolkit::{CheckState, OpenTarget, WindowGeometry, WindowState, testing::AppDriver};
 
 use crate::{
     Message, Pulse, metadata::tests::test_wav_bytes, queue::RepeatMode, spectrum::FFT_SIZE,
@@ -62,14 +62,29 @@ fn adding_tracks_updates_now_playing_and_transport_controls() {
     assert!(driver.shows("01-sunrise"), "{:?}", driver.texts());
 
     // Shuffle toggle and Repeat cycle.
+    assert_eq!(driver.check_state("Shuffle"), Some(CheckState::Unchecked));
     driver.press("Shuffle");
     assert!(driver.with(|p| p.queue.shuffle()));
+    assert_eq!(driver.check_state("Shuffle"), Some(CheckState::Checked));
+    assert_eq!(
+        driver.check_state("Repeat Off"),
+        Some(CheckState::Unchecked)
+    );
     driver.press("Repeat Off");
     assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::Queue);
+    assert_eq!(
+        driver.check_state("Repeat Queue"),
+        Some(CheckState::Checked)
+    );
     driver.press("Repeat Queue");
     assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::One);
+    assert_eq!(driver.check_state("Repeat One"), Some(CheckState::Checked));
     driver.press("Repeat One");
     assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::Off);
+    assert_eq!(
+        driver.check_state("Repeat Off"),
+        Some(CheckState::Unchecked)
+    );
 }
 
 #[test]
@@ -85,8 +100,10 @@ fn queue_panel_supports_reordering_removing_and_clearing() {
     });
     driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
 
+    assert_eq!(driver.check_state("Queue"), Some(CheckState::Unchecked));
     driver.press("Queue");
     assert!(driver.with(|p| p.queue_open));
+    assert_eq!(driver.check_state("Queue"), Some(CheckState::Checked));
     assert!(driver.shows("Up Next"), "{:?}", driver.texts());
 
     let ids: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
@@ -632,10 +649,12 @@ fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
     assert!(driver.shows("Hide Queue"), "{:?}", driver.texts());
     driver.press("Hide Queue");
     assert!(!driver.with(|p| p.queue_open));
+    assert_eq!(driver.check_state("Queue"), Some(CheckState::Unchecked));
     driver.press("Window Menu");
     assert!(driver.shows("Show Queue"), "{:?}", driver.texts());
     driver.press("Show Queue");
     assert!(driver.with(|p| p.queue_open));
+    assert_eq!(driver.check_state("Queue"), Some(CheckState::Checked));
 
     // Many tracks still keep the Add Files/Folder footer pinned inside the window.
     let paths: Vec<PathBuf> = (1..=30)

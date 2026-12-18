@@ -304,14 +304,11 @@ fn toggle_icon_button(
     active: bool,
     on_press: Message,
 ) -> View<Message> {
-    let btn = icon_button(icon_name, label_text).flat().on_press(on_press);
-    if active {
-        btn.background(paint::ACCENT_SOFT)
-            .foreground(paint::ACCENT_TEXT)
-            .into()
-    } else {
-        btn.into()
-    }
+    icon_button(icon_name, label_text)
+        .flat()
+        .active(active)
+        .on_press(on_press)
+        .into()
 }
 
 fn transport_bar(pulse: &Pulse, layout: StageLayout) -> View<Message> {
