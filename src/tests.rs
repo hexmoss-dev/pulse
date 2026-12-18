@@ -662,3 +662,25 @@ fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
         driver.with(|p| p.queue.items().iter().take(2).map(|item| item.id).collect());
     assert_eq!(reordered, [first_two[1], first_two[0]]);
 }
+
+#[test]
+fn mpris_raise_command_requests_window_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = new_driver(dir.path());
+    assert_eq!(driver.raised_count(), 0);
+
+    driver.send(Message::Mpris(crate::mpris::MprisCommand::Raise));
+    assert_eq!(driver.raised_count(), 1);
+
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state-raise.json"),
+        dir.path().join("cache-raise"),
+    );
+    assert!(!meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::Mpris(crate::mpris::MprisCommand::Raise),
+    ));
+    driver.settle();
+    assert_eq!(driver.raised_count(), 2);
+}

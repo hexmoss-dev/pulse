@@ -962,7 +962,10 @@ impl Pulse {
                 }
                 return false;
             }
-            MprisCommand::Raise => return false,
+            MprisCommand::Raise => {
+                self.sender.raise();
+                return false;
+            }
             MprisCommand::Quit => {
                 self.persist_state_sync();
                 self.sender.close();

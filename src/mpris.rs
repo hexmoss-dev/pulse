@@ -285,7 +285,7 @@ impl RootIface {
     #[zbus(property)]
     #[expect(clippy::unused_self, reason = "zbus::interface requires &self")]
     fn can_raise(&self) -> bool {
-        false
+        true
     }
 
     #[zbus(property)]
@@ -642,4 +642,36 @@ fn duration_to_us(duration: Duration) -> i64 {
 
 fn owned_value<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
     meridian_loop::bus::owned(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, atomic::AtomicU64};
+
+    use super::*;
+
+    #[test]
+    fn root_interface_advertises_and_emits_raise() {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&commands);
+        let shared = Arc::new(SharedMpris {
+            state: Mutex::new(MprisState::default()),
+            position_us: AtomicU64::new(0),
+            on_command: Box::new(move |cmd| {
+                captured
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(cmd);
+            }),
+            seeked_us: Mutex::new(None),
+        });
+        let root = RootIface { shared };
+
+        assert!(root.can_raise());
+        root.raise();
+
+        let received = commands.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(received.len(), 1);
+        assert!(matches!(received[0], MprisCommand::Raise));
+    }
 }
