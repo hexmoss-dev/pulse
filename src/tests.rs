@@ -100,10 +100,9 @@ fn queue_panel_supports_reordering_removing_and_clearing() {
     });
     driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
 
-    assert_eq!(driver.check_state("Queue"), Some(CheckState::Unchecked));
-    driver.press("Queue");
+    assert!(!driver.with(|p| p.queue_open));
+    driver.shortcut("F8");
     assert!(driver.with(|p| p.queue_open));
-    assert_eq!(driver.check_state("Queue"), Some(CheckState::Checked));
     assert!(driver.shows("Up Next"), "{:?}", driver.texts());
 
     let ids: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
@@ -526,7 +525,7 @@ fn minimum_window_and_mid_height_keep_all_controls_visible() {
 
     // Opening docked Queue on a 700px window shrinks inner page width below COMPACT_PAGE_WIDTH_MAX.
     driver.resize(700.0, 620.0);
-    driver.press("Queue");
+    driver.shortcut("F8");
     driver.settle();
     assert!(
         driver.with(|p| p.layout.is_some_and(|l| l.compact_width)),
@@ -642,19 +641,19 @@ fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
     let dir = tempfile::tempdir().unwrap();
     let mut driver = new_driver_sized(dir.path(), 900.0, 500.0);
 
-    // Empty queue panel shows empty state copy and Hide Queue in window menu.
-    driver.press("Queue");
+    // Empty queue panel opens via F8, omits a redundant toolbar toggle,
+    // and exposes Hide Queue / Show Queue in the window menu.
+    assert!(!driver.with(|p| p.queue_open));
+    driver.shortcut("F8");
     assert!(driver.shows("Tracks you open or add appear here."));
     driver.press("Window Menu");
     assert!(driver.shows("Hide Queue"), "{:?}", driver.texts());
     driver.press("Hide Queue");
     assert!(!driver.with(|p| p.queue_open));
-    assert_eq!(driver.check_state("Queue"), Some(CheckState::Unchecked));
     driver.press("Window Menu");
     assert!(driver.shows("Show Queue"), "{:?}", driver.texts());
     driver.press("Show Queue");
     assert!(driver.with(|p| p.queue_open));
-    assert_eq!(driver.check_state("Queue"), Some(CheckState::Checked));
 
     // Many tracks still keep the Add Files/Folder footer pinned inside the window.
     let paths: Vec<PathBuf> = (1..=30)
