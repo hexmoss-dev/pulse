@@ -421,12 +421,19 @@ pub fn queue_panel(pulse: &Pulse) -> View<Message> {
             .on_press(Message::ClearQueue),
     ]
     .spacing(8.0)
-    .align(Align::Fill, Align::Center);
+    .align(Align::Fill, Align::Center)
+    .margin(Insets {
+        top: PANEL_PADDING,
+        right: PANEL_PADDING,
+        bottom: 0.0,
+        left: PANEL_PADDING,
+    });
 
     let list_body: View<Message> = if pulse.queue.is_empty() {
         empty_state("audio-x-generic-symbolic", tr!("empty-queue-title"))
             .description(tr!("queue-empty-description"))
             .center()
+            .margin(Insets::x(PANEL_PADDING))
             .expand()
             .into()
     } else {
@@ -442,7 +449,10 @@ pub fn queue_panel(pulse: &Pulse) -> View<Message> {
                 (item.id, queue_row(item, idx, total, active))
             })
             .collect();
-        let list_view = pulse.reorder.card(0, rows, Message::QueueReorder);
+        let list_view = pulse
+            .reorder
+            .card(0, rows, Message::QueueReorder)
+            .margin(Insets::x(PANEL_PADDING));
         scroll(Axis::Down, list_view).expand().into()
     };
 
@@ -457,14 +467,19 @@ pub fn queue_panel(pulse: &Pulse) -> View<Message> {
             .on_press(Message::ChooseFolder { replace: false }),
     ]
     .spacing(8.0)
-    .align(Align::Fill, Align::Start);
+    .align(Align::Fill, Align::Start)
+    .margin(Insets {
+        top: 0.0,
+        right: PANEL_PADDING,
+        bottom: PANEL_PADDING,
+        left: PANEL_PADDING,
+    });
     #[cfg(test)]
     let footer = footer.on_placed(|at| Message::TestPlaced("queue-footer", at));
 
     col![header, list_body, footer]
         .spacing(12.0)
         .align(Align::Fill, Align::Fill)
-        .margin(Insets::all(PANEL_PADDING))
         .expand()
         .into()
 }

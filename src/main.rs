@@ -1252,16 +1252,10 @@ impl Pulse {
     }
 
     fn page(&self, cx: &Context) -> Page<Message> {
-        Page::new(ui::page_content(self, cx))
-            .action(
-                icon_button("list-add-symbolic", tr!("action-add-files"))
-                    .on_press(Message::ChooseFiles { replace: false }),
-            )
-            .action(
-                icon_button("sidebar-show-right-symbolic", tr!("action-toggle-queue"))
-                    .active(self.queue_open)
-                    .on_press(Message::ToggleQueue),
-            )
+        Page::new(ui::page_content(self, cx)).action(
+            icon_button("list-add-symbolic", tr!("action-add-files"))
+                .on_press(Message::ChooseFiles { replace: false }),
+        )
     }
 
     fn menu(&self) -> Vec<Vec<MenuItem<Message>>> {
