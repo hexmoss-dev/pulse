@@ -74,6 +74,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.0" date="2026-12-22">
+      <description>
+        <p>The queue sidebar drops its duplicate toolbar toggle and scrolls flush beneath the floating controls, the application icon uses sculpted satin styling, and Pulse adds Russian localization on meridian-toolkit and meridian-media 0.7.0.</p>
+        <p xml:lang="uk">Бічна панель черги прибирає дублікат перемикача й прокручується впритул під плаваючою панеллю, піктограма програми виконана у скульптурному сатиновому стилі, а Pulse додає російський переклад на базі meridian-toolkit і meridian-media 0.7.0.</p>
+        <p xml:lang="ru">Боковая панель очереди убирает дублирующую кнопку и прокручивается вплотную под плавающей панелью, значок приложения выполнен в рельефном сатиновом стиле, а Pulse добавляет русский перевод на базе meridian-toolkit и meridian-media 0.7.0.</p>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-12-18">
       <description>
         <p>MPRIS clients can raise the Pulse window, and active queue, shuffle, and repeat toggles show soft accent styling and toggled accessibility state on meridian-toolkit and meridian-media 0.6.1.</p>
