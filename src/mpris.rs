@@ -21,7 +21,7 @@ use crate::queue::RepeatMode;
 
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const PRIMARY_BUS_NAME: &str = "org.mpris.MediaPlayer2.pulse";
-const APP_DESKTOP_ENTRY: &str = "io.github.meridian_de.pulse";
+const APP_DESKTOP_ENTRY: &str = "org.hexmoss.Pulse";
 
 /// Commands delivered from external MPRIS controllers (shell media controls,
 /// lock screen, media keys) into the Pulse application loop.
@@ -115,7 +115,7 @@ impl MprisState {
         let path = if self.track_id == 0 {
             "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_owned()
         } else {
-            format!("/io/github/meridian_de/pulse/track/{}", self.track_id)
+            format!("/org/hexmoss/Pulse/track/{}", self.track_id)
         };
         OwnedObjectPath::try_from(path).expect("static MPRIS track path format is valid")
     }

@@ -35,7 +35,7 @@ use crate::{
     waveform::Waveform,
 };
 
-const ID: &str = "io.github.meridian_de.pulse";
+const ID: &str = "org.hexmoss.Pulse";
 const SPECTRUM_TICK: Duration = Duration::from_millis(25);
 const SEEK_STEP: Duration = Duration::from_secs(5);
 const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
@@ -110,8 +110,8 @@ fn main() -> ExitCode {
         .name("Pulse")
         .version(env!("CARGO_PKG_VERSION"))
         .developer("sachesi")
-        .website("https://github.com/meridian-de/pulse")
-        .issues("https://github.com/meridian-de/pulse/issues")
+        .website("https://github.com/hexmoss-dev/pulse")
+        .issues("https://github.com/hexmoss-dev/pulse/issues")
         .license("GPL-3.0-or-later")
         .copyright("© sachesi")
         .comments(tr!("about-summary"))
