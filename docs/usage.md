@@ -21,7 +21,7 @@ Track title, artist, album, duration, and embedded cover art are read from file 
 
 ## Queue and desktop controls
 
-Press `F8` or click the queue button in the toolbar to show or hide the queue panel. In the queue panel you can:
+Press `F8` or choose Show Queue / Hide Queue in the window menu to show or hide the queue panel. In the queue panel you can:
 
 - Click a track to play it, or remove individual tracks.
 - Drag rows to reorder them, or press `Alt+Up` and `Alt+Down` on a focused row.
