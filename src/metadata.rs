@@ -10,11 +10,11 @@ use std::{
 
 use meridian_files::{WriteOptions, write_whole};
 use symphonia::core::{
-    codecs::CODEC_TYPE_NULL,
-    formats::FormatOptions,
+    codecs::{CodecParameters, audio::CODEC_ID_NULL_AUDIO},
+    common::Limit,
+    formats::{FormatOptions, Track, probe::Hint},
     io::{MediaSourceStream, MediaSourceStreamOptions},
-    meta::{Limit, MetadataOptions, MetadataRevision, StandardTagKey, StandardVisualKey, Visual},
-    probe::Hint,
+    meta::{MetadataOptions, MetadataRevision, StandardTag, StandardVisualKey, Visual},
     units::TimeBase,
 };
 
@@ -71,39 +71,35 @@ fn probe_track_meta(path: &Path, cache_dir: Option<&Path>) -> Option<TrackMeta> 
     if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
         hint.with_extension(ext);
     }
-    let meta_opts = MetadataOptions {
-        limit_metadata_bytes: Limit::Maximum(MAX_METADATA_BYTES),
-        limit_visual_bytes: Limit::Maximum(MAX_COVER_BYTES),
-    };
-    let mut probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &meta_opts)
+    let meta_opts = MetadataOptions::default()
+        .limit_tag_bytes(Limit::Maximum(MAX_METADATA_BYTES))
+        .limit_visual_bytes(Limit::Maximum(MAX_COVER_BYTES));
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), meta_opts)
         .ok()?;
-    let duration = probe_track_duration(probed.format.tracks());
+    let duration = probe_track_duration(format.tracks());
 
     let mut extracted = ExtractedTags::default();
-    if let Some(mut container_meta) = probed.metadata.get()
-        && let Some(revision) = container_meta.skip_to_latest()
-    {
-        extracted.absorb(revision);
-    }
-    if let Some(revision) = probed.format.metadata().skip_to_latest() {
+    if let Some(revision) = format.metadata().skip_to_latest() {
         extracted.absorb(revision);
     }
     Some(extracted.into_track_meta(path, duration, cache_dir))
 }
 
-fn probe_track_duration(tracks: &[symphonia::core::formats::Track]) -> Option<Duration> {
-    tracks
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
-        .and_then(|track| {
-            let params = &track.codec_params;
-            let time_base = params
-                .time_base
-                .or_else(|| params.sample_rate.map(|rate| TimeBase::new(1, rate)))?;
-            let duration = crate::decode::time_to_duration(time_base, params.n_frames?);
-            (!duration.is_zero()).then_some(duration)
-        })
+fn probe_track_duration(tracks: &[Track]) -> Option<Duration> {
+    tracks.iter().find_map(|track| {
+        let Some(CodecParameters::Audio(params)) = track.codec_params.as_ref() else {
+            return None;
+        };
+        if params.codec == CODEC_ID_NULL_AUDIO {
+            return None;
+        }
+        let time_base = track
+            .time_base
+            .or_else(|| params.sample_rate.and_then(TimeBase::try_from_recip))?;
+        let duration = crate::decode::duration_to_std(time_base, track.duration?)?;
+        (!duration.is_zero()).then_some(duration)
+    })
 }
 
 #[derive(Default)]
@@ -118,29 +114,36 @@ struct ExtractedTags {
 
 impl ExtractedTags {
     fn absorb(&mut self, revision: &MetadataRevision) {
-        for tag in revision.tags() {
-            let value = tag.value.to_string();
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match tag.std_key {
-                Some(StandardTagKey::TrackTitle) if self.title.is_none() => {
-                    self.title = Some(trimmed.to_owned());
+        for tag in &revision.media.tags {
+            match tag.std.as_ref() {
+                Some(StandardTag::TrackTitle(value)) if self.title.is_none() => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        self.title = Some(trimmed.to_owned());
+                    }
                 }
-                Some(StandardTagKey::Artist) if self.artist.is_none() => {
-                    self.artist = Some(trimmed.to_owned());
+                Some(StandardTag::Artist(value)) if self.artist.is_none() => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        self.artist = Some(trimmed.to_owned());
+                    }
                 }
-                Some(StandardTagKey::AlbumArtist) if self.album_artist.is_none() => {
-                    self.album_artist = Some(trimmed.to_owned());
+                Some(StandardTag::AlbumArtist(value)) if self.album_artist.is_none() => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        self.album_artist = Some(trimmed.to_owned());
+                    }
                 }
-                Some(StandardTagKey::Album) if self.album.is_none() => {
-                    self.album = Some(trimmed.to_owned());
+                Some(StandardTag::Album(value)) if self.album.is_none() => {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        self.album = Some(trimmed.to_owned());
+                    }
                 }
                 _ => {}
             }
         }
-        for visual in revision.visuals() {
+        for visual in &revision.media.visuals {
             self.absorb_visual(visual);
         }
     }
@@ -151,7 +154,10 @@ impl ExtractedTags {
         }
         let is_front = visual.usage == Some(StandardVisualKey::FrontCover);
         if self.cover.is_none() || (is_front && !self.cover_is_front) {
-            self.cover = Some((visual.data.to_vec(), visual.media_type.clone()));
+            self.cover = Some((
+                visual.data.to_vec(),
+                visual.media_type.clone().unwrap_or_default(),
+            ));
             self.cover_is_front = is_front;
         }
     }
