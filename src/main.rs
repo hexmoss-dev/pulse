@@ -70,7 +70,7 @@ pub struct StageLayout {
 
 impl StageLayout {
     pub fn from_page_size(width: f32, height: f32) -> Self {
-        let compact_width = width.is_finite() && width > 0.0 && width < COMPACT_PAGE_WIDTH_MAX;
+        let compact_width = width.is_finite() && width > 0.0 && width <= COMPACT_PAGE_WIDTH_MAX;
         let height_tier = if height.is_finite() && height > 0.0 {
             if height < ULTRA_COMPACT_PAGE_HEIGHT_MAX {
                 HeightTier::UltraCompact
@@ -1245,7 +1245,7 @@ impl Pulse {
             StageLayout::from_page_size(width, page_height)
         } else {
             StageLayout {
-                compact_width: width.is_finite() && width > 0.0 && width < COMPACT_PAGE_WIDTH_MAX,
+                compact_width: width.is_finite() && width > 0.0 && width <= COMPACT_PAGE_WIDTH_MAX,
                 height_tier: self.layout.map_or(HeightTier::Regular, |l| l.height_tier),
             }
         }
