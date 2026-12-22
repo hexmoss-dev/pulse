@@ -51,6 +51,6 @@ Pulse registers on the session bus as `org.mpris.MediaPlayer2.pulse`, so desktop
 
 ## State and cache paths
 
-- Queue, current track, playback position, volume, shuffle, and repeat mode are saved in `$XDG_STATE_HOME/io.github.meridian_de.pulse/state.json` (defaults to `~/.local/state/io.github.meridian_de.pulse/state.json`).
-- Computed track waveforms are cached under `$XDG_CACHE_HOME/io.github.meridian_de.pulse` (defaults to `~/.cache/io.github.meridian_de.pulse`).
+- Queue, current track, playback position, volume, shuffle, and repeat mode are saved in `$XDG_STATE_HOME/org.hexmoss.Pulse/state.json` (defaults to `~/.local/state/org.hexmoss.Pulse/state.json`).
+- Computed track waveforms are cached under `$XDG_CACHE_HOME/org.hexmoss.Pulse` (defaults to `~/.cache/org.hexmoss.Pulse`).
 - Set `RUST_LOG=debug` to enable diagnostic logging on stderr.

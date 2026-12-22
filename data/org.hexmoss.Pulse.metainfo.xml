@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.meridian_de.pulse</id>
+  <id>org.hexmoss.Pulse</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Pulse</name>
@@ -28,11 +28,14 @@
       <li xml:lang="uk">Керування чергою з перетягуванням, перемішуванням, режимами повтору, обкладинками й тегами, збереженням між запусками та підтримкою MPRIS2 для оболонки й екрана блокування</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.meridian_de.pulse.desktop</launchable>
-  <url type="homepage">https://github.com/meridian-de/pulse</url>
-  <url type="bugtracker">https://github.com/meridian-de/pulse/issues</url>
-  <url type="vcs-browser">https://github.com/meridian-de/pulse</url>
-  <developer id="io.github.meridian_de">
+  <launchable type="desktop-id">org.hexmoss.Pulse.desktop</launchable>
+  <replaces>
+    <id>io.github.meridian_de.pulse</id>
+  </replaces>
+  <url type="homepage">https://github.com/hexmoss-dev/pulse</url>
+  <url type="bugtracker">https://github.com/hexmoss-dev/pulse/issues</url>
+  <url type="vcs-browser">https://github.com/hexmoss-dev/pulse</url>
+  <developer id="org.hexmoss">
     <name>sachesi</name>
     <name xml:lang="ru">sachesi</name>
     <name xml:lang="uk">sachesi</name>
@@ -55,19 +58,19 @@
   </supports>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.2.0/data/screenshots/player.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/pulse/v0.2.0/data/screenshots/player.png</image>
       <caption>Play audio with embedded cover art and a whole-track waveform seek bar</caption>
       <caption xml:lang="uk">Відтворення аудіо з обкладинкою та інтерактивною хвильовою шкалою перемотування</caption>
       <caption xml:lang="ru">Воспроизведение аудио с обложкой и интерактивной волновой шкалой перемотки</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.2.0/data/screenshots/queue.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/pulse/v0.2.0/data/screenshots/queue.png</image>
       <caption>Arrange tracks in the persistent playback queue beside the player</caption>
       <caption xml:lang="uk">Керування чергою відтворення поруч із програвачем</caption>
       <caption xml:lang="ru">Управление очередью воспроизведения рядом с проигрывателем</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.2.0/data/screenshots/compact.png</image>
+      <image>https://raw.githubusercontent.com/hexmoss-dev/pulse/v0.2.0/data/screenshots/compact.png</image>
       <caption>Adapt playback controls and waveform cleanly to compact windows</caption>
       <caption xml:lang="uk">Адаптивне компонування керування та хвильової шкали для компактних вікон</caption>
       <caption xml:lang="ru">Адаптивная компоновка управления и волновой шкалы для компактных окон</caption>

@@ -7,7 +7,7 @@ Fedora 44, 45, and Rawhide, from the Copr project [sachesi/meridian](https://cop
     sudo dnf copr enable sachesi/meridian
     sudo dnf install pulse
 
-Vendored source archives and checksums are attached to each [release](https://github.com/meridian-de/pulse/releases).
+Vendored source archives and checksums are attached to each [release](https://github.com/hexmoss-dev/pulse/releases).
 
 ## What you need
 
@@ -43,4 +43,4 @@ To make Pulse the default player for all supported audio types for the current u
     sudo just uninstall
     just prefix=$HOME/.local uninstall
 
-Queue state stays in `~/.local/state/io.github.meridian_de.pulse/state.json` and cached waveforms in `~/.cache/io.github.meridian_de.pulse`; removing those folders clears them.
+Queue state stays in `~/.local/state/org.hexmoss.Pulse/state.json` and cached waveforms in `~/.cache/org.hexmoss.Pulse`; removing those folders clears them.
