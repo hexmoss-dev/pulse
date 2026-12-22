@@ -4,20 +4,27 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <name>Pulse</name>
+  <name xml:lang="ru">Pulse</name>
   <name xml:lang="uk">Pulse</name>
   <summary>Play audio</summary>
+  <summary xml:lang="ru">Слушайте аудио</summary>
   <summary xml:lang="uk">Слухайте аудіо</summary>
   <description>
     <p>Pulse is the audio player of the Meridian desktop. Open audio files or folders, arrange a queue that persists across restarts, and listen with a live frequency spectrum above an interactive whole-track waveform seek bar.</p>
+    <p xml:lang="ru">Pulse — аудиопроигрыватель рабочего стола Meridian. Открывайте аудиофайлы или папки, составляйте очередь, сохраняющуюся между запусками, и слушайте музыку с живым спектром частот над интерактивной волновой шкалой перемотки всего трека.</p>
     <p xml:lang="uk">Pulse — аудіопрогравач робочого столу Meridian. Відкривайте аудіофайли чи теки, формуйте чергу, що зберігається між запусками, та слухайте музику з живим спектром частот над інтерактивною хвильовою шкалою перемотування.</p>
     <ul>
       <li>Plays MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, and Matroska audio directly through PipeWire</li>
+      <li xml:lang="ru">Воспроизводит MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A и Matroska напрямую через PipeWire</li>
       <li xml:lang="uk">Відтворює MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A та Matroska безпосередньо через PipeWire</li>
       <li>Interactive whole-track waveform seek bar computed once in the background and cached on disk for instant reopening</li>
+      <li xml:lang="ru">Интерактивная волновая шкала перемотки всего трека, вычисляемая в фоне и кэшируемая на диске для мгновенного повторного открытия</li>
       <li xml:lang="uk">Інтерактивна хвильова шкала перемотування всього треку, що обчислюється у фоні й кешується на диску для миттєвого повторного відкриття</li>
       <li>Live GPU-rendered frequency spectrum above the waveform while playing, pausing cleanly when playback stops or the window is hidden</li>
+      <li xml:lang="ru">Живой спектр частот на GPU над волновой шкалой во время воспроизведения, останавливающий отрисовку на паузе или при скрытом окне</li>
       <li xml:lang="uk">Спектр частот на GPU над хвильовою шкалою під час відтворення, який зупиняє малювання на паузі або коли вікно приховано</li>
       <li>Queue ordering with drag-and-drop, shuffle, repeat modes, cover art and tag metadata, persistence across restarts, and MPRIS2 controls for the desktop shell and lock screen</li>
+      <li xml:lang="ru">Управление очередью с перетаскиванием, перемешиванием, режимами повтора, обложками и тегами, сохранением между запусками и поддержкой MPRIS2 для оболочки рабочего стола и экрана блокировки</li>
       <li xml:lang="uk">Керування чергою з перетягуванням, перемішуванням, режимами повтору, обкладинками й тегами, збереженням між запусками та підтримкою MPRIS2 для оболонки й екрана блокування</li>
     </ul>
   </description>
@@ -27,6 +34,7 @@
   <url type="vcs-browser">https://github.com/meridian-de/pulse</url>
   <developer id="io.github.meridian_de">
     <name>sachesi</name>
+    <name xml:lang="ru">sachesi</name>
     <name xml:lang="uk">sachesi</name>
   </developer>
   <branding>
