@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.1.3
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -137,6 +137,10 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Tue Dec 22 2026 sachesi <xsachesi@pm.me> - 0.2.0-1
+- Release 0.2.0 against meridian-toolkit and meridian-media 0.7.0 crates
+- Drop duplicate queue toggle, scroll queue flush, add Russian catalog, and adopt satin icon
+
 * Fri Dec 18 2026 sachesi <xsachesi@pm.me> - 0.1.3-1
 - Release 0.1.3 against meridian-toolkit and meridian-media 0.6.1 crates
 - Handle MPRIS Raise requests and use active toggle styling on queue and transport buttons
