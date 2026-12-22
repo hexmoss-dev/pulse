@@ -47,19 +47,22 @@
   </supports>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.1.0/data/screenshots/player.png</image>
+      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.2.0/data/screenshots/player.png</image>
       <caption>Play audio with embedded cover art and a whole-track waveform seek bar</caption>
       <caption xml:lang="uk">Відтворення аудіо з обкладинкою та інтерактивною хвильовою шкалою перемотування</caption>
+      <caption xml:lang="ru">Воспроизведение аудио с обложкой и интерактивной волновой шкалой перемотки</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.1.0/data/screenshots/queue.png</image>
+      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.2.0/data/screenshots/queue.png</image>
       <caption>Arrange tracks in the persistent playback queue beside the player</caption>
       <caption xml:lang="uk">Керування чергою відтворення поруч із програвачем</caption>
+      <caption xml:lang="ru">Управление очередью воспроизведения рядом с проигрывателем</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.1.0/data/screenshots/compact.png</image>
+      <image>https://raw.githubusercontent.com/meridian-de/pulse/v0.2.0/data/screenshots/compact.png</image>
       <caption>Adapt playback controls and waveform cleanly to compact windows</caption>
       <caption xml:lang="uk">Адаптивне компонування керування та хвильової шкали для компактних вікон</caption>
+      <caption xml:lang="ru">Адаптивная компоновка управления и волновой шкалы для компактных окон</caption>
     </screenshot>
   </screenshots>
   <releases>
