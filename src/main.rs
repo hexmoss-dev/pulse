@@ -107,9 +107,7 @@ fn main() -> ExitCode {
     };
     let about = About::default()
         .icon(ID)
-        .name("Pulse")
         .version(env!("CARGO_PKG_VERSION"))
-        .developer("sachesi")
         .website("https://github.com/hexmoss-dev/pulse")
         .issues("https://github.com/hexmoss-dev/pulse/issues")
         .license("GPL-3.0-or-later")
