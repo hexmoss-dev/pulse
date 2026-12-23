@@ -3,7 +3,8 @@
 translator-credits = sachesi
 about-summary = Програвач аудіо
 
-window-title = { $title } — Pulse
+app-title = Аудіопрогравач
+window-title = { $title } — Аудіопрогравач
 
 empty-queue-title = Черга порожня
 empty-queue-description = Відкрийте аудіофайли чи теки або перетягніть їх сюди, щоб слухати.

@@ -118,7 +118,7 @@ fn main() -> ExitCode {
         .translators(translators);
 
     Program::new(ID)
-        .name("Pulse")
+        .name(tr!("app-title"))
         .size(900, 620)
         .min_size(360, 420)
         .about(about)
@@ -1338,7 +1338,7 @@ impl App for Pulse {
         let suspended = cx.suspended();
         self.suspended.set(suspended);
         let window_title = self.queue.current().map_or_else(
-            || "Pulse".to_owned(),
+            || tr!("app-title"),
             |track| tr!("window-title", title = track.title.clone()),
         );
         let lifted = self.reorder.lifted(|id| {

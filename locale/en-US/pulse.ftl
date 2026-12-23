@@ -3,7 +3,8 @@
 translator-credits = translator-credits
 about-summary = Play audio
 
-window-title = { $title } — Pulse
+app-title = Audio Player
+window-title = { $title } — Audio Player
 
 empty-queue-title = No Audio Queued
 empty-queue-description = Open audio files or folders, or drop them here to listen.
