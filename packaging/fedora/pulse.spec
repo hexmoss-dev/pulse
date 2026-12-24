@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -137,6 +137,11 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Thu Dec 24 2026 sachesi <xsachesi@pm.me> - 0.3.0-1
+- Read all metadata revisions when probing audio tracks
+- Switch application ID to org.hexmoss.Pulse and show the localized Audio Player name
+- Build against meridian-toolkit and meridian-media 0.8.1
+
 * Tue Dec 22 2026 sachesi <xsachesi@pm.me> - 0.2.0-1
 - Release 0.2.0 against meridian-toolkit and meridian-media 0.7.0 crates
 - Drop duplicate queue toggle, scroll queue flush, add Russian catalog, and adopt satin icon

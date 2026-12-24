@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.0" date="2026-12-24">
+      <description>
+        <p>Audio Player reads all metadata revisions when probing tracks, switches to org.hexmoss.Pulse with the localized Audio Player name in the desktop entry, window title, and About dialog, and builds against meridian-toolkit and meridian-media 0.8.1.</p>
+        <p xml:lang="uk">Аудіоплеєр читає всі ревізії метаданих під час аналізу доріжок, перейшов на org.hexmoss.Pulse із локалізованою назвою «Аудіоплеєр» у файлі запуску, заголовку вікна й вікні «Про програму» та збирається з meridian-toolkit і meridian-media 0.8.1.</p>
+        <p xml:lang="ru">Аудиоплеер читает все ревизии метаданных при анализе дорожек, перешёл на org.hexmoss.Pulse с локализованным названием «Аудиоплеер» в файле запуска, заголовке окна и окне «О приложении» и собирается с meridian-toolkit и meridian-media 0.8.1.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-22">
       <description>
         <p>The queue sidebar drops its duplicate toolbar toggle and scrolls flush beneath the floating controls, the application icon uses sculpted satin styling, and Pulse adds Russian localization on meridian-toolkit and meridian-media 0.7.0.</p>
