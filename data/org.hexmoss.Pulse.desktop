@@ -18,3 +18,16 @@ Keywords[ru]=Pulse;Audio;Music;Player;Sound;Waveform;Spectrum;аудио;муз�
 Keywords[uk]=Pulse;Audio;Music;Player;Sound;аудіо;музика;програвач;звук;спектр;
 MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/mp4;audio/aac;audio/x-aac;audio/wav;audio/x-wav;audio/x-matroska;audio/webm;
 StartupNotify=true
+Actions=replace;append;
+
+[Desktop Action replace]
+Name=Play and Replace Queue
+Name[ru]=Воспроизвести с заменой очереди
+Name[uk]=Відтворити із заміною черги
+Exec=pulse --replace %U
+
+[Desktop Action append]
+Name=Add to Queue
+Name[ru]=Добавить в очередь
+Name[uk]=Додати до черги
+Exec=pulse --append %U
