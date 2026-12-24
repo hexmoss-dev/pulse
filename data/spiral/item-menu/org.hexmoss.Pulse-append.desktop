@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Add to Audio Player Queue
+Name[ru]=Добавить в очередь Аудиопроигрывателя
+Name[uk]=Додати до черги Аудіопрогравача
+Comment=Append the selected audio to the playback queue
+Comment[ru]=Добавить выбранное аудио в конец очереди воспроизведения
+Comment[uk]=Додати вибране аудіо в кінець черги відтворення
+Exec=pulse --append %U
+TryExec=pulse
+Icon=org.hexmoss.Pulse
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/mp4;audio/aac;audio/x-aac;audio/wav;audio/x-wav;audio/x-matroska;audio/webm;inode/directory;
+X-Spiral-DefaultDisabled=true

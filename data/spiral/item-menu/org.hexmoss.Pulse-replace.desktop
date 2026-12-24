@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Play in Audio Player
+Name[ru]=Воспроизвести в Аудиопроигрывателе
+Name[uk]=Відтворити в Аудіопрогравачі
+Comment=Replace the playback queue with the selected audio
+Comment[ru]=Заменить очередь воспроизведения выбранным аудио
+Comment[uk]=Замінити чергу відтворення вибраним аудіо
+Exec=pulse --replace %U
+TryExec=pulse
+Icon=org.hexmoss.Pulse
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/mp4;audio/aac;audio/x-aac;audio/wav;audio/x-wav;audio/x-matroska;audio/webm;inode/directory;
+X-Spiral-DefaultDisabled=true

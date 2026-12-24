@@ -101,6 +101,10 @@ install -Dpm 0755 target/rpm/pulse %{buildroot}%{_bindir}/pulse
 
 install -Dpm 0644 data/%{app_id}.desktop \
   %{buildroot}%{_datadir}/applications/%{app_id}.desktop
+install -Dpm 0644 data/spiral/item-menu/%{app_id}-replace.desktop \
+  %{buildroot}%{_datadir}/spiral/item-menu/%{app_id}-replace.desktop
+install -Dpm 0644 data/spiral/item-menu/%{app_id}-append.desktop \
+  %{buildroot}%{_datadir}/spiral/item-menu/%{app_id}-append.desktop
 install -Dpm 0644 data/%{app_id}.metainfo.xml \
   %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 install -Dpm 0644 data/icons/hicolor/scalable/apps/%{app_id}.svg \
@@ -122,6 +126,8 @@ find %{buildroot} -type d -exec chmod 00755 {} +
 
 %check
 desktop-file-validate %{buildroot}%{_datadir}/applications/%{app_id}.desktop
+desktop-file-validate %{buildroot}%{_datadir}/spiral/item-menu/%{app_id}-replace.desktop
+desktop-file-validate %{buildroot}%{_datadir}/spiral/item-menu/%{app_id}-append.desktop
 appstreamcli validate --no-net --pedantic %{buildroot}%{_metainfodir}/%{app_id}.metainfo.xml
 test -x %{buildroot}%{_bindir}/pulse
 
@@ -132,6 +138,10 @@ test -x %{buildroot}%{_bindir}/pulse
 %doc README.md docs
 %{_bindir}/pulse
 %{_datadir}/applications/%{app_id}.desktop
+%dir %{_datadir}/spiral
+%dir %{_datadir}/spiral/item-menu
+%{_datadir}/spiral/item-menu/%{app_id}-replace.desktop
+%{_datadir}/spiral/item-menu/%{app_id}-append.desktop
 %{_metainfodir}/%{app_id}.metainfo.xml
 %{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg

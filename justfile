@@ -41,7 +41,7 @@ run *args: build-debug
 check:
     cargo fmt --check
     cargo clippy --all-targets --locked -- -D warnings
-    desktop-file-validate data/{{app_id}}.desktop
+    desktop-file-validate data/{{app_id}}.desktop data/spiral/item-menu/*.desktop
     appstreamcli validate --no-net --pedantic data/{{app_id}}.metainfo.xml
 
 # Unit and integration tests.
@@ -57,6 +57,7 @@ install:
     @test -x {{release}}/{{crate}} || { echo "error: {{release}}/{{crate}} missing; run 'just build' first" >&2; exit 1; }
     install -Dm755 {{release}}/{{crate}} "{{bindir}}/{{crate}}"
     install -Dm644 data/{{app_id}}.desktop "{{datadir}}/applications/{{app_id}}.desktop"
+    for file in data/spiral/item-menu/*.desktop; do install -Dm644 "$file" "{{datadir}}/spiral/item-menu/$(basename "$file")"; done
     install -Dm644 data/{{app_id}}.metainfo.xml "{{datadir}}/metainfo/{{app_id}}.metainfo.xml"
     install -Dm644 data/icons/hicolor/scalable/apps/{{app_id}}.svg "{{datadir}}/icons/hicolor/scalable/apps/{{app_id}}.svg"
     install -Dm644 data/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg "{{datadir}}/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg"
@@ -70,6 +71,7 @@ install:
 uninstall:
     rm -f "{{bindir}}/{{crate}}"
     rm -f "{{datadir}}/applications/{{app_id}}.desktop" "{{datadir}}/metainfo/{{app_id}}.metainfo.xml"
+    for file in data/spiral/item-menu/*.desktop; do rm -f "{{datadir}}/spiral/item-menu/$(basename "$file")"; done
     rm -f "{{datadir}}/icons/hicolor/scalable/apps/{{app_id}}.svg" "{{datadir}}/icons/hicolor/symbolic/apps/{{app_id}}-symbolic.svg"
     for file in {{translations}}; do rm -f "{{datadir}}/$file"; done
     update-desktop-database -q "{{datadir}}/applications" || true
