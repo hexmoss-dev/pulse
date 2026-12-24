@@ -1,10 +1,12 @@
+mod core;
+
 use std::{
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use meridian_toolkit::{CheckState, OpenTarget, WindowGeometry, WindowState, testing::AppDriver};
+use meridian_toolkit::{CheckState, WindowGeometry, WindowState, testing::AppDriver};
 
 use crate::{
     Message, Pulse, metadata::tests::test_wav_bytes, queue::RepeatMode, spectrum::FFT_SIZE,
@@ -100,9 +102,9 @@ fn queue_panel_supports_reordering_removing_and_clearing() {
     });
     driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
 
-    assert!(!driver.with(|p| p.queue_open));
+    assert!(!driver.with(|p| p.playlist_visible));
     driver.shortcut("F8");
-    assert!(driver.with(|p| p.queue_open));
+    assert!(driver.with(|p| p.playlist_visible));
     assert!(driver.shows("Up Next"), "{:?}", driver.texts());
 
     let ids: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
@@ -232,27 +234,6 @@ fn scrub_and_state_persistence_restore_queue_across_restarts() {
     );
     assert!((restored.with(|p| p.volume) - 0.6).abs() < 1e-4);
     assert!(!restored.with(Pulse::is_playing));
-}
-
-#[test]
-fn open_targets_collects_local_paths_and_ignores_uris() {
-    let targets = [
-        OpenTarget::Uri("https://example.com/stream.ogg".to_owned()),
-        OpenTarget::Path(PathBuf::from("/tmp/track-1.flac")),
-        OpenTarget::Path(PathBuf::from("/tmp/track-2.mp3")),
-    ];
-    let messages = super::open_targets(&targets);
-    assert_eq!(messages.len(), 1);
-    assert!(matches!(
-        &messages[0],
-        Message::OpenPaths { paths, replace: true }
-            if paths == &[PathBuf::from("/tmp/track-1.flac"), PathBuf::from("/tmp/track-2.mp3")]
-    ));
-
-    assert!(
-        super::open_targets(&[OpenTarget::Uri("https://example.com/a.ogg".to_owned())]).is_empty()
-    );
-    assert!(super::open_targets(&[]).is_empty());
 }
 
 #[test]
@@ -629,7 +610,7 @@ fn window_height_overrides_inflated_stage_size_and_clamps_width_with_queue_open(
 
     // Shrinking a wide window while the queue is open must clamp stage_width
     // immediately so compact_width updates without waiting for StageSized.
-    app.queue_open = true;
+    app.playlist_visible = true;
     app.apply(Message::StageSized(580.0, 570.0));
     assert!(app.layout.is_some_and(|l| !l.compact_width));
     assert!(app.apply(Message::WindowChanged(WindowGeometry::new(380.0, 620.0))));
@@ -643,17 +624,17 @@ fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
 
     // Empty queue panel opens via F8, omits a redundant toolbar toggle,
     // and exposes Hide Queue / Show Queue in the window menu.
-    assert!(!driver.with(|p| p.queue_open));
+    assert!(!driver.with(|p| p.playlist_visible));
     driver.shortcut("F8");
     assert!(driver.shows("Tracks you open or add appear here."));
     driver.press("Window Menu");
     assert!(driver.shows("Hide Queue"), "{:?}", driver.texts());
     driver.press("Hide Queue");
-    assert!(!driver.with(|p| p.queue_open));
+    assert!(!driver.with(|p| p.playlist_visible));
     driver.press("Window Menu");
     assert!(driver.shows("Show Queue"), "{:?}", driver.texts());
     driver.press("Show Queue");
-    assert!(driver.with(|p| p.queue_open));
+    assert!(driver.with(|p| p.playlist_visible));
 
     // Many tracks still keep the Add Files/Folder footer pinned inside the window.
     let paths: Vec<PathBuf> = (1..=30)

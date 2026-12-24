@@ -1,0 +1,623 @@
+//! `org.freedesktop.portal.GlobalShortcuts` (v2) session D-Bus client.
+//!
+//! Registers discrete playback actions with empty default triggers so users
+//! bind keys in system settings or via `ConfigureShortcuts` (when portal
+//! version >= 2) without colliding with desktop shortcuts.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    task::Poll,
+};
+
+use meridian_toolkit::subscription::Stream;
+use zbus::{
+    Connection, MatchRule, MessageStream,
+    fdo::DBusProxy,
+    message::{Message, Type as MessageType},
+    names::BusName,
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
+};
+
+use crate::tr;
+
+const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
+const CONFIGURE_MIN_VERSION: u32 = 2;
+
+static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type PortalShortcutList = Vec<(String, HashMap<String, OwnedValue>)>;
+
+/// Discrete global shortcut actions exposed to the desktop portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    Play,
+    Pause,
+    Stop,
+    Previous,
+    Next,
+    StopAfterCurrent,
+}
+
+impl ShortcutAction {
+    pub const ALL: [Self; 6] = [
+        Self::Play,
+        Self::Pause,
+        Self::Stop,
+        Self::Previous,
+        Self::Next,
+        Self::StopAfterCurrent,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::Stop => "stop",
+            Self::Previous => "previous",
+            Self::Next => "next",
+            Self::StopAfterCurrent => "stop-after-current",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "play" => Some(Self::Play),
+            "pause" => Some(Self::Pause),
+            "stop" => Some(Self::Stop),
+            "previous" => Some(Self::Previous),
+            "next" => Some(Self::Next),
+            "stop-after-current" => Some(Self::StopAfterCurrent),
+            _ => None,
+        }
+    }
+
+    pub fn description(self) -> String {
+        match self {
+            Self::Play => tr!("action-play"),
+            Self::Pause => tr!("action-pause"),
+            Self::Stop => tr!("action-stop"),
+            Self::Previous => tr!("action-previous"),
+            Self::Next => tr!("action-next"),
+            Self::StopAfterCurrent => tr!("action-stop-after-current"),
+        }
+    }
+}
+
+/// One shortcut entry returned by `BindShortcuts` or `ShortcutsChanged`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundShortcut {
+    pub action: ShortcutAction,
+    pub description: String,
+    pub trigger_description: String,
+}
+
+/// Availability and lifecycle state of the `GlobalShortcuts` portal session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GlobalShortcutsStatus {
+    #[default]
+    Connecting,
+    Ready,
+    Declined,
+    Unavailable,
+}
+
+/// UI-facing snapshot of `GlobalShortcuts` portal availability and bindings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalShortcutsState {
+    pub status: GlobalShortcutsStatus,
+    pub portal_version: u32,
+    pub can_configure_shortcuts: bool,
+    pub shortcuts: Vec<BoundShortcut>,
+}
+
+/// Events delivered from the portal background loop into Pulse's message loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalShortcutsEvent {
+    Ready {
+        portal_version: u32,
+        shortcuts: Vec<BoundShortcut>,
+    },
+    ShortcutsChanged(Vec<BoundShortcut>),
+    Declined {
+        portal_version: u32,
+    },
+    Unavailable,
+    Activated(ShortcutAction),
+    Deactivated(ShortcutAction),
+}
+
+enum Command {
+    Configure { parent_window: String },
+    Shutdown,
+}
+
+/// Non-blocking handle to the `GlobalShortcuts` background D-Bus client.
+pub struct GlobalShortcutsService {
+    commands: async_channel::Sender<Command>,
+    stop: Arc<AtomicBool>,
+}
+
+impl GlobalShortcutsService {
+    /// Connects to `org.freedesktop.portal.Desktop` on the session bus in the
+    /// background; falls back to `Unavailable` when the portal is absent.
+    pub fn start(on_event: impl Fn(GlobalShortcutsEvent) + Send + Sync + 'static) -> Self {
+        let (commands, rx) = async_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        let on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync> = Arc::new(on_event);
+        meridian_loop::spawn_off_thread(move || {
+            zbus::block_on(async move {
+                let Ok(bus) = Connection::session().await else {
+                    tracing::debug!("session D-Bus unavailable; GlobalShortcuts disabled");
+                    on_event(GlobalShortcutsEvent::Unavailable);
+                    return;
+                };
+                run_portal_loop(bus, PORTAL_DEST.to_owned(), rx, bg_stop, on_event).await;
+            });
+        });
+        Self { commands, stop }
+    }
+
+    /// Inert handle for headless UI tests without a D-Bus portal.
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        let (commands, _rx) = async_channel::unbounded();
+        Self {
+            commands,
+            stop: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Connects over an explicit bus connection and destination for headless D-Bus tests.
+    #[cfg(test)]
+    pub fn start_on_connection(
+        bus: Connection,
+        destination: String,
+        on_event: impl Fn(GlobalShortcutsEvent) + Send + Sync + 'static,
+    ) -> Self {
+        let (commands, rx) = async_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_stop = Arc::clone(&stop);
+        let on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync> = Arc::new(on_event);
+        meridian_loop::spawn_off_thread(move || {
+            zbus::block_on(run_portal_loop(bus, destination, rx, bg_stop, on_event));
+        });
+        Self { commands, stop }
+    }
+
+    /// Requests the portal's shortcut configuration UI (v2+ portals only).
+    pub fn configure(&self, parent_window: String) {
+        let _ = self.commands.try_send(Command::Configure { parent_window });
+    }
+}
+
+impl Drop for GlobalShortcutsService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.commands.try_send(Command::Shutdown);
+        self.commands.close();
+    }
+}
+
+async fn run_portal_loop(
+    bus: Connection,
+    dest: String,
+    rx: async_channel::Receiver<Command>,
+    stop: Arc<AtomicBool>,
+    on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
+) {
+    let Some((portal_owner, version)) = probe_portal(&bus, &dest).await else {
+        on_event(GlobalShortcutsEvent::Unavailable);
+        return;
+    };
+    let Some(session_handle) = create_session(&bus, &dest, &portal_owner, &rx).await else {
+        if !stop.load(Ordering::Acquire) {
+            on_event(GlobalShortcutsEvent::Unavailable);
+        }
+        return;
+    };
+    let Ok(mut signal_stream) = subscribe_portal_signals(&bus, &portal_owner).await else {
+        close_session(&bus, &dest, &session_handle).await;
+        on_event(GlobalShortcutsEvent::Unavailable);
+        return;
+    };
+    match bind_shortcuts(&bus, &dest, &portal_owner, &session_handle, &rx).await {
+        Some(BindOutcome::Bound(shortcuts)) => {
+            on_event(GlobalShortcutsEvent::Ready {
+                portal_version: version,
+                shortcuts,
+            });
+        }
+        Some(BindOutcome::Declined) => {
+            on_event(GlobalShortcutsEvent::Declined {
+                portal_version: version,
+            });
+        }
+        Some(BindOutcome::Failed) | None => {
+            close_session(&bus, &dest, &session_handle).await;
+            if !stop.load(Ordering::Acquire) {
+                on_event(GlobalShortcutsEvent::Unavailable);
+            }
+            return;
+        }
+    }
+
+    while !stop.load(Ordering::Acquire) {
+        match select_either(next_message(&mut signal_stream), rx.recv()).await {
+            Either::Left(Some(Ok(msg))) => {
+                handle_portal_signal(&msg, &session_handle, &on_event);
+            }
+            Either::Left(Some(Err(error))) => {
+                tracing::debug!("GlobalShortcuts signal stream error: {error}");
+            }
+            Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => break,
+            Either::Right(Ok(Command::Configure { parent_window })) => {
+                if version >= CONFIGURE_MIN_VERSION {
+                    configure_shortcuts(&bus, &dest, &session_handle, &parent_window).await;
+                } else {
+                    tracing::debug!(
+                        "ConfigureShortcuts skipped: portal version {version} < {CONFIGURE_MIN_VERSION}"
+                    );
+                }
+            }
+        }
+    }
+
+    close_session(&bus, &dest, &session_handle).await;
+}
+
+async fn probe_portal(bus: &Connection, dest: &str) -> Option<(String, u32)> {
+    let bus_name = BusName::try_from(dest).ok()?;
+    let owner = DBusProxy::new(bus)
+        .await
+        .ok()?
+        .get_name_owner(bus_name)
+        .await
+        .ok()?;
+    let reply = bus
+        .call_method(
+            Some(dest),
+            PORTAL_PATH,
+            Some(PROPERTIES_IFACE),
+            "Get",
+            &(PORTAL_IFACE, "version"),
+        )
+        .await
+        .ok()?;
+    let raw: OwnedValue = reply.body().deserialize().ok()?;
+    let version = u32::try_from(raw).ok()?;
+    Some((owner.to_string(), version))
+}
+
+async fn create_session(
+    bus: &Connection,
+    dest: &str,
+    portal_owner: &str,
+    rx: &async_channel::Receiver<Command>,
+) -> Option<OwnedObjectPath> {
+    let handle_token = next_token("pulse_req");
+    let session_token = next_token("pulse_sess");
+    let expected_path = expected_request_path(bus, &handle_token)?;
+    let mut responses = subscribe_request_response(bus, portal_owner, &expected_path)
+        .await
+        .ok()?;
+
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(handle_token.as_str()));
+    options.insert("session_handle_token", Value::from(session_token.as_str()));
+
+    let reply = bus
+        .call_method(
+            Some(dest),
+            PORTAL_PATH,
+            Some(PORTAL_IFACE),
+            "CreateSession",
+            &(&options,),
+        )
+        .await
+        .ok()?;
+    let actual_path: OwnedObjectPath = reply.body().deserialize().ok()?;
+    if actual_path.as_str() != expected_path {
+        responses = subscribe_request_response(bus, portal_owner, actual_path.as_str())
+            .await
+            .ok()?;
+    }
+
+    let (code, results) = wait_request_response(&mut responses, rx).await?;
+    if code != 0 {
+        tracing::debug!("GlobalShortcuts.CreateSession returned response code {code}");
+        return None;
+    }
+    extract_session_handle(&results)
+}
+
+enum BindOutcome {
+    Bound(Vec<BoundShortcut>),
+    Declined,
+    Failed,
+}
+
+async fn bind_shortcuts(
+    bus: &Connection,
+    dest: &str,
+    portal_owner: &str,
+    session_handle: &OwnedObjectPath,
+    rx: &async_channel::Receiver<Command>,
+) -> Option<BindOutcome> {
+    let handle_token = next_token("pulse_bind");
+    let expected_path = expected_request_path(bus, &handle_token)?;
+    let mut responses = subscribe_request_response(bus, portal_owner, &expected_path)
+        .await
+        .ok()?;
+
+    let descriptions: Vec<(ShortcutAction, String)> = ShortcutAction::ALL
+        .into_iter()
+        .map(|action| (action, action.description()))
+        .collect();
+    // Omit preferred_trigger so Pulse never claims default global chords.
+    let asked: Vec<(&str, HashMap<&str, Value<'_>>)> = descriptions
+        .iter()
+        .map(|(action, desc)| {
+            let mut props = HashMap::new();
+            props.insert("description", Value::from(desc.as_str()));
+            (action.id(), props)
+        })
+        .collect();
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    options.insert("handle_token", Value::from(handle_token.as_str()));
+
+    let reply = bus
+        .call_method(
+            Some(dest),
+            PORTAL_PATH,
+            Some(PORTAL_IFACE),
+            "BindShortcuts",
+            &(session_handle.as_ref(), &asked, "", &options),
+        )
+        .await
+        .ok()?;
+    let actual_path: OwnedObjectPath = reply.body().deserialize().ok()?;
+    if actual_path.as_str() != expected_path {
+        responses = subscribe_request_response(bus, portal_owner, actual_path.as_str())
+            .await
+            .ok()?;
+    }
+
+    let (code, results) = wait_request_response(&mut responses, rx).await?;
+    Some(match code {
+        0 => BindOutcome::Bound(extract_shortcuts_from_results(&results)),
+        1 => BindOutcome::Declined,
+        other => {
+            tracing::debug!("GlobalShortcuts.BindShortcuts returned response code {other}");
+            BindOutcome::Failed
+        }
+    })
+}
+
+async fn configure_shortcuts(
+    bus: &Connection,
+    dest: &str,
+    session_handle: &OwnedObjectPath,
+    parent_window: &str,
+) {
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    if let Err(error) = bus
+        .call_method(
+            Some(dest),
+            PORTAL_PATH,
+            Some(PORTAL_IFACE),
+            "ConfigureShortcuts",
+            &(session_handle.as_ref(), parent_window, &options),
+        )
+        .await
+    {
+        tracing::warn!("GlobalShortcuts.ConfigureShortcuts failed: {error}");
+    }
+}
+
+async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjectPath) {
+    let _ = bus
+        .call_method(
+            Some(dest),
+            session_handle.as_str(),
+            Some(SESSION_IFACE),
+            "Close",
+            &(),
+        )
+        .await;
+}
+
+async fn subscribe_request_response(
+    bus: &Connection,
+    portal_owner: &str,
+    request_path: &str,
+) -> zbus::Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(portal_owner)?
+        .path(request_path)?
+        .interface(REQUEST_IFACE)?
+        .member("Response")?
+        .build();
+    MessageStream::for_match_rule(rule, bus, None).await
+}
+
+async fn subscribe_portal_signals(
+    bus: &Connection,
+    portal_owner: &str,
+) -> zbus::Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender(portal_owner)?
+        .path(PORTAL_PATH)?
+        .interface(PORTAL_IFACE)?
+        .build();
+    MessageStream::for_match_rule(rule, bus, None).await
+}
+
+async fn wait_request_response(
+    responses: &mut MessageStream,
+    rx: &async_channel::Receiver<Command>,
+) -> Option<(u32, HashMap<String, OwnedValue>)> {
+    loop {
+        match select_either(next_message(responses), rx.recv()).await {
+            Either::Left(Some(Ok(msg))) => {
+                if let Ok(parsed) = msg
+                    .body()
+                    .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                {
+                    return Some(parsed);
+                }
+            }
+            Either::Left(Some(Err(_))) | Either::Right(Ok(Command::Configure { .. })) => {}
+            Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => return None,
+        }
+    }
+}
+
+fn handle_portal_signal(
+    msg: &Message,
+    session_handle: &OwnedObjectPath,
+    on_event: &Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
+) {
+    let header = msg.header();
+    let Some(member) = header.member() else {
+        return;
+    };
+    match member.as_str() {
+        "Activated" => {
+            if let Ok((path, id, _timestamp, _options)) =
+                msg.body()
+                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                && path == *session_handle
+                && let Some(action) = ShortcutAction::from_id(&id)
+            {
+                on_event(GlobalShortcutsEvent::Activated(action));
+            }
+        }
+        "Deactivated" => {
+            if let Ok((path, id, _timestamp, _options)) =
+                msg.body()
+                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                && path == *session_handle
+                && let Some(action) = ShortcutAction::from_id(&id)
+            {
+                on_event(GlobalShortcutsEvent::Deactivated(action));
+            }
+        }
+        "ShortcutsChanged" => {
+            if let Ok((path, raw)) = msg
+                .body()
+                .deserialize::<(OwnedObjectPath, PortalShortcutList)>()
+                && path == *session_handle
+            {
+                on_event(GlobalShortcutsEvent::ShortcutsChanged(
+                    parse_bound_shortcuts(raw),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn next_token(prefix: &str) -> String {
+    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{}_{}", std::process::id(), seq)
+}
+
+fn expected_request_path(bus: &Connection, token: &str) -> Option<String> {
+    let sender = bus
+        .unique_name()?
+        .as_str()
+        .trim_start_matches(':')
+        .replace('.', "_");
+    Some(format!("{PORTAL_PATH}/request/{sender}/{token}"))
+}
+
+fn extract_session_handle(results: &HashMap<String, OwnedValue>) -> Option<OwnedObjectPath> {
+    let raw = results.get("session_handle")?.try_clone().ok()?;
+    if let Ok(path) = OwnedObjectPath::try_from(raw.try_clone().ok()?) {
+        return Some(path);
+    }
+    let text = String::try_from(raw).ok()?;
+    OwnedObjectPath::try_from(text).ok()
+}
+
+fn extract_shortcuts_from_results(results: &HashMap<String, OwnedValue>) -> Vec<BoundShortcut> {
+    let Some(raw) = results.get("shortcuts").and_then(|v| v.try_clone().ok()) else {
+        return Vec::new();
+    };
+    PortalShortcutList::try_from(raw)
+        .map(parse_bound_shortcuts)
+        .unwrap_or_default()
+}
+
+fn parse_bound_shortcuts(raw: PortalShortcutList) -> Vec<BoundShortcut> {
+    let mut out = Vec::new();
+    for (id, details) in raw {
+        let Some(action) = ShortcutAction::from_id(&id) else {
+            continue;
+        };
+        let description = details
+            .get("description")
+            .and_then(value_as_string)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| action.description());
+        let trigger_description = details
+            .get("trigger_description")
+            .and_then(value_as_string)
+            .unwrap_or_default();
+        out.push(BoundShortcut {
+            action,
+            description,
+            trigger_description,
+        });
+    }
+    out
+}
+
+fn value_as_string(value: &OwnedValue) -> Option<String> {
+    let cloned = value.try_clone().ok()?;
+    String::try_from(cloned).ok()
+}
+
+async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
+    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+async fn select_either<A, B>(
+    left: impl Future<Output = A>,
+    right: impl Future<Output = B>,
+) -> Either<A, B> {
+    let mut left = std::pin::pin!(left);
+    let mut right = std::pin::pin!(right);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = left.as_mut().poll(cx) {
+            return Poll::Ready(Either::Left(value));
+        }
+        if let Poll::Ready(value) = right.as_mut().poll(cx) {
+            return Poll::Ready(Either::Right(value));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

@@ -197,6 +197,35 @@ impl MprisService {
         Self { shared, wake, stop }
     }
 
+    /// Starts the MPRIS2 service on an explicit D-Bus connection and bus name for headless tests.
+    #[cfg(test)]
+    pub fn start_on_connection(
+        bus: zbus::Connection,
+        bus_name: String,
+        on_command: impl Fn(MprisCommand) + Send + Sync + 'static,
+    ) -> Self {
+        let shared = Arc::new(SharedMpris {
+            state: Mutex::new(MprisState::default()),
+            position_us: AtomicU64::new(0),
+            on_command: Box::new(on_command),
+            seeked_us: Mutex::new(None),
+        });
+        let (wake, rx) = async_channel::bounded::<()>(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let bg_shared = Arc::clone(&shared);
+        let bg_stop = Arc::clone(&stop);
+        meridian_loop::spawn_off_thread(move || {
+            zbus::block_on(run_mpris_on_bus(
+                bus,
+                Some(bus_name),
+                bg_shared,
+                rx,
+                bg_stop,
+            ));
+        });
+        Self { shared, wake, stop }
+    }
+
     /// Inert MPRIS handle for headless tests.
     #[cfg(test)]
     pub fn disabled() -> Self {
@@ -505,7 +534,17 @@ async fn run_mpris_loop(
         tracing::debug!("session D-Bus unavailable; MPRIS disabled");
         return;
     };
-    let Some(bus_name) = register_interfaces(&bus, &shared).await else {
+    run_mpris_on_bus(bus, None, shared, rx, stop).await;
+}
+
+async fn run_mpris_on_bus(
+    bus: zbus::Connection,
+    requested_name: Option<String>,
+    shared: Arc<SharedMpris>,
+    rx: async_channel::Receiver<()>,
+    stop: Arc<AtomicBool>,
+) {
+    let Some(bus_name) = register_interfaces(&bus, requested_name, &shared).await else {
         return;
     };
     let mut prev = shared.snapshot();
@@ -528,7 +567,11 @@ async fn run_mpris_loop(
     let _ = server.remove::<RootIface, _>(MPRIS_PATH).await;
 }
 
-async fn register_interfaces(bus: &zbus::Connection, shared: &Arc<SharedMpris>) -> Option<String> {
+async fn register_interfaces(
+    bus: &zbus::Connection,
+    requested_name: Option<String>,
+    shared: &Arc<SharedMpris>,
+) -> Option<String> {
     let server = bus.object_server();
     if server
         .at(
@@ -555,13 +598,19 @@ async fn register_interfaces(bus: &zbus::Connection, shared: &Arc<SharedMpris>) 
         let _ = server.remove::<RootIface, _>(MPRIS_PATH).await;
         return None;
     }
-    let primary = PRIMARY_BUS_NAME.to_owned();
-    if bus.request_name(primary.as_str()).await.is_ok() {
-        return Some(primary);
-    }
-    let fallback = format!("{PRIMARY_BUS_NAME}.instance{}", std::process::id());
-    if bus.request_name(fallback.as_str()).await.is_ok() {
-        return Some(fallback);
+    if let Some(name) = requested_name {
+        if bus.request_name(name.as_str()).await.is_ok() {
+            return Some(name);
+        }
+    } else {
+        let primary = PRIMARY_BUS_NAME.to_owned();
+        if bus.request_name(primary.as_str()).await.is_ok() {
+            return Some(primary);
+        }
+        let fallback = format!("{PRIMARY_BUS_NAME}.instance{}", std::process::id());
+        if bus.request_name(fallback.as_str()).await.is_ok() {
+            return Some(fallback);
+        }
     }
     let _ = server.remove::<PlayerIface, _>(MPRIS_PATH).await;
     let _ = server.remove::<RootIface, _>(MPRIS_PATH).await;
@@ -645,33 +694,4 @@ fn owned_value<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex, atomic::AtomicU64};
-
-    use super::*;
-
-    #[test]
-    fn root_interface_advertises_and_emits_raise() {
-        let commands = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&commands);
-        let shared = Arc::new(SharedMpris {
-            state: Mutex::new(MprisState::default()),
-            position_us: AtomicU64::new(0),
-            on_command: Box::new(move |cmd| {
-                captured
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(cmd);
-            }),
-            seeked_us: Mutex::new(None),
-        });
-        let root = RootIface { shared };
-
-        assert!(root.can_raise());
-        root.raise();
-
-        let received = commands.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(received.len(), 1);
-        assert!(matches!(received[0], MprisCommand::Raise));
-    }
-}
+mod tests;

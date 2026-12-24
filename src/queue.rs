@@ -1,16 +1,20 @@
-//! Playback queue state, shuffle/repeat navigation, reordering, and XDG state persistence.
+//! Playback queue state, shuffle/repeat navigation, multi-item reordering,
+//! in-memory undo snapshots, and XDG state persistence.
+
+mod persistence;
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Sender},
-    thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use meridian_files::{WriteOptions, write_whole};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+pub use self::persistence::save_state;
+pub use self::persistence::{PersistedState, StateSaver, load_state};
 use crate::library::fallback_title;
 
 /// Repeat behavior when advancing through the queue.
@@ -60,30 +64,12 @@ pub struct QueueItem {
     pub duration: Option<Duration>,
 }
 
-/// Serializable state persisted across restarts.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PersistedState {
-    pub paths: Vec<PathBuf>,
-    pub current: Option<usize>,
-    pub position_ms: u64,
-    pub shuffle: bool,
-    pub repeat: RepeatMode,
-    pub volume: f32,
-    pub muted: bool,
-}
-
-impl Default for PersistedState {
-    fn default() -> Self {
-        Self {
-            paths: Vec::new(),
-            current: None,
-            position_ms: 0,
-            shuffle: false,
-            repeat: RepeatMode::Off,
-            volume: 1.0,
-            muted: false,
-        }
-    }
+/// Purely in-memory queue snapshot captured before destructive queue replacements or clears.
+#[derive(Debug, Clone)]
+pub struct QueueSnapshot {
+    items: Vec<QueueItem>,
+    current: Option<usize>,
+    shuffle_order: Vec<usize>,
 }
 
 /// Ordered audio playback queue with optional shuffle permutation and repeat mode.
@@ -128,6 +114,11 @@ impl Queue {
 
     pub fn shuffle(&self) -> bool {
         self.shuffle
+    }
+
+    #[cfg(test)]
+    pub fn shuffle_order(&self) -> &[usize] {
+        &self.shuffle_order
     }
 
     pub fn repeat(&self) -> RepeatMode {
@@ -218,44 +209,40 @@ impl Queue {
         true
     }
 
-    /// Removes the item with `id`. Returns `true` if the currently playing track changed.
+    /// Removes the item with `id`. Returns `true` if the currently active track changed.
+    #[cfg(test)]
     pub fn remove_id(&mut self, id: u64) -> bool {
-        let Some(pos) = self.items.iter().position(|item| item.id == id) else {
+        self.remove_ids(&[id])
+    }
+
+    /// Removes all items whose IDs appear in `ids` while preserving `current` and
+    /// `shuffle_order`. Returns `true` if the currently active track was removed.
+    pub fn remove_ids(&mut self, ids: &[u64]) -> bool {
+        if ids.is_empty() || self.items.is_empty() {
             return false;
-        };
-        let shuffle_pos = if self.shuffle && self.current == Some(pos) {
-            self.shuffle_order.iter().position(|&idx| idx == pos)
-        } else {
-            None
-        };
-        self.items.remove(pos);
-        self.shuffle_order.retain(|&idx| idx != pos);
-        for idx in &mut self.shuffle_order {
-            if *idx > pos {
-                *idx -= 1;
+        }
+        let remove_set: HashSet<u64> = ids.iter().copied().collect();
+        let old_len = self.items.len();
+        let mut old_to_new: Vec<Option<usize>> = vec![None; old_len];
+        let mut kept = Vec::with_capacity(old_len);
+        for (old_idx, item) in self.items.drain(..).enumerate() {
+            if !remove_set.contains(&item.id) {
+                old_to_new[old_idx] = Some(kept.len());
+                kept.push(item);
             }
         }
-        match self.current {
-            Some(cur) if cur == pos => {
-                self.current = if self.items.is_empty() {
-                    None
-                } else if let Some(order_pos) = shuffle_pos {
-                    self.shuffle_order
-                        .get(order_pos)
-                        .or_else(|| self.shuffle_order.last())
-                        .copied()
-                        .or(Some(0))
-                } else {
-                    Some(pos.min(self.items.len() - 1))
-                };
-                true
-            }
-            Some(cur) if cur > pos => {
-                self.current = Some(cur - 1);
-                false
-            }
-            _ => false,
+        if kept.len() == old_len {
+            self.items = kept;
+            return false;
         }
+        let next_shuffled = self.next_surviving_shuffled(&old_to_new);
+        self.items = kept;
+        self.shuffle_order = self
+            .shuffle_order
+            .iter()
+            .filter_map(|&old_idx| old_to_new[old_idx])
+            .collect();
+        self.remap_current_after_remove(&old_to_new, next_shuffled)
     }
 
     /// Moves an item from `from` to `to` while preserving `current` and `shuffle_order`.
@@ -263,35 +250,136 @@ impl Queue {
         if from >= self.items.len() || to >= self.items.len() || from == to {
             return false;
         }
-        let item = self.items.remove(from);
-        self.items.insert(to, item);
-        let remap = |idx: usize| -> usize {
-            if idx == from {
-                to
-            } else if from < to && idx > from && idx <= to {
-                idx - 1
-            } else if to < from && idx >= to && idx < from {
-                idx + 1
-            } else {
-                idx
-            }
-        };
-        if let Some(cur) = self.current {
-            self.current = Some(remap(cur));
-        }
-        for idx in &mut self.shuffle_order {
-            *idx = remap(*idx);
-        }
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        self.apply_permutation(&order);
         true
     }
 
-    /// Moves the item identified by `id` into `target_index` (among the remaining items).
-    pub fn move_id_to(&mut self, id: u64, target_index: usize) -> bool {
-        let Some(from) = self.items.iter().position(|item| item.id == id) else {
+    /// Moves all items matching `ids` (preserving their current visual order) as a
+    /// contiguous block inserted at `target_index` among the remaining items, while
+    /// remapping `current` and `shuffle_order`.
+    pub fn move_ids_to(&mut self, ids: &[u64], target_index: usize) -> bool {
+        if ids.is_empty() || self.items.len() < 2 {
             return false;
+        }
+        let move_set: HashSet<u64> = ids.iter().copied().collect();
+        let mut moved = Vec::new();
+        let mut remaining = Vec::new();
+        for (old_idx, item) in self.items.iter().enumerate() {
+            if move_set.contains(&item.id) {
+                moved.push(old_idx);
+            } else {
+                remaining.push(old_idx);
+            }
+        }
+        if moved.is_empty() {
+            return false;
+        }
+        let insert_at = target_index.min(remaining.len());
+        let mut order = Vec::with_capacity(self.items.len());
+        order.extend_from_slice(&remaining[..insert_at]);
+        order.extend_from_slice(&moved);
+        order.extend_from_slice(&remaining[insert_at..]);
+        if order
+            .iter()
+            .enumerate()
+            .all(|(new_idx, &old_idx)| new_idx == old_idx)
+        {
+            return false;
+        }
+        self.apply_permutation(&order);
+        true
+    }
+
+    /// Shifts all items matching `ids` up (`delta < 0`) or down (`delta > 0`) by
+    /// `|delta|` slots without reordering selected items relative to each other,
+    /// preserving `current` and `shuffle_order`.
+    pub fn shift_ids_by(&mut self, ids: &[u64], delta: isize) -> bool {
+        if ids.is_empty() || delta == 0 || self.items.len() < 2 {
+            return false;
+        }
+        let selected: HashSet<u64> = ids.iter().copied().collect();
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        let mut marks: Vec<bool> = self
+            .items
+            .iter()
+            .map(|item| selected.contains(&item.id))
+            .collect();
+        let steps = delta.unsigned_abs().min(self.items.len());
+        let mut moved_any = false;
+        for _ in 0..steps {
+            let step_moved = if delta < 0 {
+                shift_marked_up(&mut order, &mut marks)
+            } else {
+                shift_marked_down(&mut order, &mut marks)
+            };
+            if !step_moved {
+                break;
+            }
+            moved_any = true;
+        }
+        if !moved_any {
+            return false;
+        }
+        self.apply_permutation(&order);
+        true
+    }
+
+    /// Captures an in-memory snapshot for undo before a destructive replace or clear.
+    pub fn capture_undo(&self) -> QueueSnapshot {
+        QueueSnapshot {
+            items: self.items.clone(),
+            current: self.current,
+            shuffle_order: self.shuffle_order.clone(),
+        }
+    }
+
+    /// Restores an in-memory queue snapshot.
+    ///
+    /// When `active_match` is provided (`(id, path)` of the currently playing or
+    /// paused track) and that track exists in the restored queue (preferring exact
+    /// ID match, then path match), `current` maps to that track and this returns
+    /// `true` so playback can continue uninterrupted. Otherwise `current` restores
+    /// the snapshot's active index marker and this returns `false`.
+    pub fn restore_undo(
+        &mut self,
+        snapshot: QueueSnapshot,
+        active_match: Option<(u64, &Path)>,
+    ) -> bool {
+        self.items = snapshot.items;
+        let max_id = self.items.iter().map(|item| item.id).max().unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+
+        let matched_idx = active_match.and_then(|(active_id, active_path)| {
+            self.items
+                .iter()
+                .position(|item| item.id == active_id)
+                .or_else(|| self.items.iter().position(|item| item.path == active_path))
+        });
+
+        let preserved_active = matched_idx.is_some();
+        self.current = if let Some(idx) = matched_idx {
+            Some(idx)
+        } else if self.items.is_empty() {
+            None
+        } else {
+            snapshot.current.map(|idx| idx.min(self.items.len() - 1))
         };
-        let to = target_index.min(self.items.len().saturating_sub(1));
-        self.move_item(from, to)
+
+        if self.shuffle {
+            if is_valid_permutation(&snapshot.shuffle_order, self.items.len()) {
+                self.shuffle_order = snapshot.shuffle_order;
+            } else {
+                self.rebuild_shuffle(default_seed());
+            }
+        } else {
+            self.shuffle_order.clear();
+        }
+        preserved_active
     }
 
     /// Clears all items from the queue.
@@ -391,7 +479,7 @@ impl Queue {
         Some(prev_idx)
     }
 
-    /// Snapshots queue state for persistence.
+    /// Snapshots queue and audio state for persistence.
     pub fn snapshot(&self, position: Duration, volume: f32, muted: bool) -> PersistedState {
         PersistedState {
             paths: self.items.iter().map(|item| item.path.clone()).collect(),
@@ -401,28 +489,103 @@ impl Queue {
             repeat: self.repeat,
             volume: volume.clamp(0.0, 1.0),
             muted,
+            ..PersistedState::default()
         }
     }
 
-    /// Restores queue state from persisted data, omitting missing files.
+    /// Restores queue state from persisted data, warning and skipping missing or
+    /// unreadable files while remapping `current` onto the surviving entries.
     pub fn restore(&mut self, state: &PersistedState) {
         self.clear();
         let mut kept_paths = Vec::new();
         let mut mapped_current = None;
         for (idx, path) in state.paths.iter().enumerate() {
-            if path.is_file() {
-                if state.current == Some(idx) {
-                    mapped_current = Some(kept_paths.len());
+            match check_readable_file(path) {
+                Ok(()) => {
+                    if mapped_current.is_none() && state.current.is_some_and(|cur| idx >= cur) {
+                        mapped_current = Some(kept_paths.len());
+                    }
+                    kept_paths.push(path.clone());
                 }
-                kept_paths.push(path.clone());
+                Err(reason) => {
+                    tracing::warn!(
+                        "skipping unavailable queued track {}: {reason}",
+                        path.display()
+                    );
+                }
             }
         }
         self.append(kept_paths);
         if !self.items.is_empty() {
-            self.current = Some(mapped_current.unwrap_or(0));
+            let fallback = self.items.len() - 1;
+            self.current = Some(match state.current {
+                Some(_) => mapped_current.unwrap_or(fallback),
+                None => 0,
+            });
         }
         self.repeat = state.repeat;
         self.set_shuffle(state.shuffle);
+    }
+
+    fn apply_permutation(&mut self, order: &[usize]) {
+        let mut slots: Vec<Option<QueueItem>> = self.items.drain(..).map(Some).collect();
+        let mut remap = vec![0_usize; order.len()];
+        self.items.reserve(order.len());
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            remap[old_idx] = new_idx;
+            if let Some(item) = slots[old_idx].take() {
+                self.items.push(item);
+            }
+        }
+        if let Some(cur) = self.current {
+            self.current = Some(remap[cur]);
+        }
+        for idx in &mut self.shuffle_order {
+            *idx = remap[*idx];
+        }
+    }
+
+    fn next_surviving_shuffled(&self, old_to_new: &[Option<usize>]) -> Option<usize> {
+        if !self.shuffle {
+            return None;
+        }
+        let cur = self.current?;
+        if old_to_new[cur].is_some() {
+            return None;
+        }
+        let order_pos = self.shuffle_order.iter().position(|&idx| idx == cur)?;
+        self.shuffle_order[order_pos + 1..]
+            .iter()
+            .find_map(|&old_idx| old_to_new[old_idx])
+    }
+
+    fn remap_current_after_remove(
+        &mut self,
+        old_to_new: &[Option<usize>],
+        next_shuffled: Option<usize>,
+    ) -> bool {
+        let Some(cur) = self.current else {
+            return false;
+        };
+        if let Some(mapped) = old_to_new[cur] {
+            self.current = Some(mapped);
+            return false;
+        }
+        if self.items.is_empty() {
+            self.current = None;
+            return true;
+        }
+        self.current = if self.shuffle {
+            next_shuffled
+                .or_else(|| self.shuffle_order.last().copied())
+                .or(Some(0))
+        } else {
+            old_to_new[cur + 1..]
+                .iter()
+                .find_map(|slot| *slot)
+                .or_else(|| Some(self.items.len() - 1))
+        };
+        true
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -471,6 +634,53 @@ impl Queue {
     }
 }
 
+fn shift_marked_up(order: &mut [usize], marks: &mut [bool]) -> bool {
+    let mut moved = false;
+    for idx in 1..order.len() {
+        if marks[idx] && !marks[idx - 1] {
+            order.swap(idx, idx - 1);
+            marks.swap(idx, idx - 1);
+            moved = true;
+        }
+    }
+    moved
+}
+
+fn shift_marked_down(order: &mut [usize], marks: &mut [bool]) -> bool {
+    let mut moved = false;
+    for idx in (0..order.len().saturating_sub(1)).rev() {
+        if marks[idx] && !marks[idx + 1] {
+            order.swap(idx, idx + 1);
+            marks.swap(idx, idx + 1);
+            moved = true;
+        }
+    }
+    moved
+}
+
+fn is_valid_permutation(order: &[usize], len: usize) -> bool {
+    if order.len() != len {
+        return false;
+    }
+    let mut seen = vec![false; len];
+    for &idx in order {
+        if idx >= len || seen[idx] {
+            return false;
+        }
+        seen[idx] = true;
+    }
+    true
+}
+
+fn check_readable_file(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    fs::File::open(path).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn fisher_yates(slice: &mut [usize], state: &mut u64) {
     if slice.len() < 2 {
         return;
@@ -493,266 +703,5 @@ fn default_seed() -> u64 {
         .map_or(1, |dur| dur.as_nanos() as u64)
 }
 
-/// Loads persisted state from `state_file`, returning `None` if missing or invalid.
-pub fn load_state(state_file: &Path) -> Option<PersistedState> {
-    let text = fs::read_to_string(state_file).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-/// Persists `state` atomically to `state_file`.
-pub fn save_state(state_file: &Path, state: &PersistedState) {
-    let Ok(bytes) = serde_json::to_vec_pretty(state) else {
-        return;
-    };
-    if let Err(error) = write_whole(state_file, &bytes, WriteOptions::DEFAULT) {
-        tracing::warn!(
-            "cannot save queue state to {}: {error}",
-            state_file.display()
-        );
-    }
-}
-
-enum SaveCommand {
-    Write(PersistedState),
-    Flush(mpsc::Sender<()>),
-    Shutdown,
-}
-
-/// Serialized background writer that keeps state persistence off the UI thread
-/// while guaranteeing newer snapshots never race behind older ones.
-pub struct StateSaver {
-    state_file: PathBuf,
-    tx: Option<Sender<SaveCommand>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl StateSaver {
-    pub fn background(state_file: PathBuf) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let path = state_file.clone();
-        let handle = thread::Builder::new()
-            .name("pulse-state".to_owned())
-            .spawn(move || run_saver(&path, &rx))
-            .ok();
-        Self {
-            state_file,
-            tx: handle.as_ref().map(|_| tx),
-            thread: handle,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn inline(state_file: PathBuf) -> Self {
-        Self {
-            state_file,
-            tx: None,
-            thread: None,
-        }
-    }
-
-    pub fn save(&self, state: PersistedState) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(SaveCommand::Write(state));
-        } else {
-            save_state(&self.state_file, &state);
-        }
-    }
-
-    pub fn save_sync(&self, state: PersistedState) {
-        if let Some(tx) = &self.tx {
-            let (done_tx, done_rx) = mpsc::channel();
-            if tx.send(SaveCommand::Write(state)).is_ok()
-                && tx.send(SaveCommand::Flush(done_tx)).is_ok()
-            {
-                let _ = done_rx.recv();
-            }
-        } else {
-            save_state(&self.state_file, &state);
-        }
-    }
-}
-
-impl Drop for StateSaver {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(SaveCommand::Shutdown);
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_saver(path: &Path, rx: &mpsc::Receiver<SaveCommand>) {
-    while let Ok(cmd) = rx.recv() {
-        let mut latest = None;
-        let mut flushers = Vec::new();
-        let mut shutdown = false;
-
-        let mut absorb = |msg: SaveCommand| match msg {
-            SaveCommand::Write(snapshot) => latest = Some(snapshot),
-            SaveCommand::Flush(done) => flushers.push(done),
-            SaveCommand::Shutdown => shutdown = true,
-        };
-        absorb(cmd);
-        while let Ok(next) = rx.try_recv() {
-            absorb(next);
-        }
-        if let Some(snapshot) = latest {
-            save_state(path, &snapshot);
-        }
-        for done in flushers {
-            let _ = done.send(());
-        }
-        if shutdown {
-            break;
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn paths(names: &[&str]) -> Vec<PathBuf> {
-        names.iter().map(PathBuf::from).collect()
-    }
-
-    #[test]
-    fn append_select_remove_and_clear_update_current_cleanly() {
-        let mut queue = Queue::new();
-        let ids = queue.append(paths(&["a.flac", "b.flac", "c.flac"]));
-        assert_eq!(queue.current_index(), Some(0));
-        assert!(queue.select_id(ids[1]));
-        assert_eq!(queue.current_index(), Some(1));
-
-        // Removing an earlier item keeps current pointing at the same track.
-        assert!(!queue.remove_id(ids[0]));
-        assert_eq!(queue.current().map(|item| item.id), Some(ids[1]));
-
-        // Removing the current item advances to the item now at that slot.
-        assert!(queue.remove_id(ids[1]));
-        assert_eq!(queue.current().map(|item| item.id), Some(ids[2]));
-
-        queue.clear();
-        assert!(queue.is_empty());
-        assert_eq!(queue.current_index(), None);
-    }
-
-    #[test]
-    fn move_item_preserves_current_track_identity() {
-        let mut queue = Queue::new();
-        let ids = queue.append(paths(&["a.mp3", "b.mp3", "c.mp3", "d.mp3"]));
-        queue.select_id(ids[1]);
-        assert!(queue.move_item(1, 3));
-        let order: Vec<u64> = queue.items().iter().map(|item| item.id).collect();
-        assert_eq!(order, [ids[0], ids[2], ids[3], ids[1]]);
-        assert_eq!(queue.current_index(), Some(3));
-        assert_eq!(queue.current().map(|item| item.id), Some(ids[1]));
-    }
-
-    #[test]
-    fn repeat_modes_control_auto_advance_and_wrap() {
-        let mut queue = Queue::new();
-        queue.append(paths(&["1.flac", "2.flac"]));
-
-        // Repeat Off stops at the end.
-        assert_eq!(queue.advance_next(true), Some(1));
-        assert_eq!(queue.advance_next(true), None);
-        assert_eq!(queue.step_previous(), Some(0));
-        assert_eq!(queue.step_previous(), None);
-
-        // Repeat One repeats current on auto-advance, still steps manually.
-        queue.set_repeat(RepeatMode::One);
-        assert!(queue.can_go_next());
-        assert!(!queue.can_go_previous());
-        assert_eq!(queue.advance_next(true), Some(0));
-        assert_eq!(queue.advance_next(false), Some(1));
-        assert!(!queue.can_go_next());
-        assert!(queue.can_go_previous());
-
-        // Repeat Queue wraps both directions.
-        queue.set_repeat(RepeatMode::Queue);
-        assert!(queue.can_go_next());
-        assert!(queue.can_go_previous());
-        assert_eq!(queue.advance_next(true), Some(0));
-        assert_eq!(queue.step_previous(), Some(1));
-    }
-
-    #[test]
-    fn removing_current_track_under_shuffle_advances_in_shuffle_order() {
-        let mut queue = Queue::new();
-        let ids = queue.append(paths(&["1.mp3", "2.mp3", "3.mp3", "4.mp3", "5.mp3"]));
-        queue.set_shuffle_with_seed(true, 42);
-        let expected_next = queue.index_at_order(1).expect("second shuffled slot");
-        assert!(queue.remove_id(ids[0]));
-        let expected_after = expected_next - 1;
-        assert_eq!(queue.current_index(), Some(expected_after));
-    }
-
-    #[test]
-    fn shuffle_keeps_current_track_first_and_visits_every_track_once() {
-        let mut queue = Queue::new();
-        queue.append(paths(&["1.mp3", "2.mp3", "3.mp3", "4.mp3", "5.mp3"]));
-        queue.set_shuffle_with_seed(true, 42);
-
-        let mut visited = vec![queue.current_index().unwrap()];
-        while let Some(next) = queue.advance_next(true) {
-            visited.push(next);
-        }
-        assert_eq!(visited[0], 0);
-        visited.sort_unstable();
-        assert_eq!(visited, [0, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn persistence_roundtrips_existing_files_and_filters_missing_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a.flac");
-        let b = dir.path().join("b.flac");
-        let missing = dir.path().join("gone.flac");
-        fs::write(&a, b"").unwrap();
-        fs::write(&b, b"").unwrap();
-
-        let state_file = dir.path().join("state.json");
-        let saved = PersistedState {
-            paths: vec![a.clone(), missing, b.clone()],
-            current: Some(2),
-            position_ms: 12_500,
-            shuffle: true,
-            repeat: RepeatMode::Queue,
-            volume: 0.75,
-            muted: true,
-        };
-        save_state(&state_file, &saved);
-
-        let loaded = load_state(&state_file).expect("state loads");
-        assert_eq!(loaded, saved);
-
-        let mut restored = Queue::new();
-        restored.restore(&loaded);
-        assert_eq!(restored.len(), 2);
-        assert_eq!(restored.current().map(|item| item.path.clone()), Some(b));
-        assert!(restored.shuffle());
-        assert_eq!(restored.repeat(), RepeatMode::Queue);
-    }
-
-    #[test]
-    fn background_state_saver_persists_latest_snapshot_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("async-state.json");
-        let saver = StateSaver::background(state_file.clone());
-        saver.save(PersistedState {
-            volume: 0.2,
-            ..PersistedState::default()
-        });
-        saver.save_sync(PersistedState {
-            volume: 0.85,
-            muted: true,
-            ..PersistedState::default()
-        });
-        let loaded = load_state(&state_file).expect("saved state loads");
-        assert!((loaded.volume - 0.85).abs() < 1e-4);
-        assert!(loaded.muted);
-    }
-}
+mod tests;

@@ -1,12 +1,19 @@
 //! Pulse: audio player of the Meridian desktop with a live spectrum over an
-//! interactive whole-track waveform seek bar, queue persistence, and MPRIS2.
+//! interactive whole-track waveform seek bar, queue persistence, MPRIS2, and
+//! portal global shortcuts.
 
+mod cli;
+mod config;
 mod decode;
 mod engine;
+mod global_shortcuts;
 mod i18n;
+mod layout;
 mod library;
 mod metadata;
 mod mpris;
+mod playback;
+mod playlist;
 mod queue;
 mod spectrum;
 mod ui;
@@ -14,80 +21,36 @@ mod waveform;
 
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
-use meridian_toolkit::{files, prelude::*};
+use meridian_toolkit::{prelude::*, settings::Settings};
 
 use crate::{
+    config::{Config, OpenMode},
     engine::{AudioEngine, EngineEvent},
+    global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState},
     metadata::{CoverArt, TrackMeta},
     mpris::{MprisCommand, MprisService, MprisState, PlaybackStatus},
-    queue::{Queue, QueueItem, StateSaver},
+    queue::{PersistedState, Queue, QueueItem, QueueSnapshot, StateSaver},
     spectrum::{SPECTRUM_BARS, SpectrumAnalyzer},
     waveform::Waveform,
 };
 
-const ID: &str = "org.hexmoss.Pulse";
-const SPECTRUM_TICK: Duration = Duration::from_millis(25);
+pub use crate::layout::{DropState, HeightTier, StageLayout};
+
+pub(crate) const ID: &str = "org.hexmoss.Pulse";
+pub(crate) const SPECTRUM_TICK: Duration = Duration::from_millis(25);
 const SEEK_STEP: Duration = Duration::from_secs(5);
-const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
+pub(crate) const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 const VOLUME_STEP: f32 = 0.05;
 const QUEUE_PANEL_MIN: f32 = 280.0;
 const QUEUE_PANEL_MAX: f32 = 380.0;
-const COMPACT_PAGE_WIDTH_MAX: f32 = 420.0;
-const COMPACT_PAGE_HEIGHT_MAX: f32 = 540.0;
-const ULTRA_COMPACT_PAGE_HEIGHT_MAX: f32 = 340.0;
-const META_BATCH_SIZE: usize = 16;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum DropState {
-    #[default]
-    Idle,
-    Hovering,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum HeightTier {
-    #[default]
-    Regular,
-    Compact,
-    UltraCompact,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StageLayout {
-    pub compact_width: bool,
-    pub height_tier: HeightTier,
-}
-
-impl StageLayout {
-    pub fn from_page_size(width: f32, height: f32) -> Self {
-        let compact_width = width.is_finite() && width > 0.0 && width <= COMPACT_PAGE_WIDTH_MAX;
-        let height_tier = if height.is_finite() && height > 0.0 {
-            if height < ULTRA_COMPACT_PAGE_HEIGHT_MAX {
-                HeightTier::UltraCompact
-            } else if height < COMPACT_PAGE_HEIGHT_MAX {
-                HeightTier::Compact
-            } else {
-                HeightTier::Regular
-            }
-        } else {
-            HeightTier::Regular
-        };
-        Self {
-            compact_width,
-            height_tier,
-        }
-    }
-}
+pub(crate) const META_BATCH_SIZE: usize = 16;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -98,6 +61,9 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+
+    let settings = config::app_settings();
+    let initial_config = config::load(&settings);
 
     let translators = tr!("translator-credits");
     let translators = if translators == "translator-credits" {
@@ -120,30 +86,17 @@ fn main() -> ExitCode {
         .size(900, 620)
         .min_size(360, 420)
         .about(about)
-        .on_open(open_targets)
-        .run(|sender| Pulse::new(sender, default_state_file(), default_cache_dir()))
-}
-
-fn open_targets(targets: &[OpenTarget]) -> Vec<Message> {
-    let paths: Vec<PathBuf> = targets
-        .iter()
-        .filter_map(|target| match target {
-            OpenTarget::Path(path) => Some(path.clone()),
-            OpenTarget::Uri(_) => None,
-        })
-        .collect();
-    if paths.is_empty() {
-        Vec::new()
-    } else {
-        vec![Message::OpenPaths {
-            paths,
-            replace: true,
-        }]
-    }
+        .keep_in_background(initial_config.keep_in_background)
+        .on_arguments_in(cli::parse_arguments)
+        .run(move |sender| Pulse::new(sender, settings, default_state_file(), default_cache_dir()))
 }
 
 #[derive(Clone)]
 pub enum Message {
+    OpenExternal {
+        paths: Vec<PathBuf>,
+        mode: Option<OpenMode>,
+    },
     OpenPaths {
         paths: Vec<PathBuf>,
         replace: bool,
@@ -172,17 +125,34 @@ pub enum Message {
     DropFiles(Vec<PathBuf>),
     Engine(EngineEvent),
     Mpris(MprisCommand),
+    GlobalShortcuts(GlobalShortcutsEvent),
+    ConfigureGlobalShortcuts,
+    ConfigureGlobalShortcutsFor(String),
+    SetOpenMode(OpenMode),
+    SetKeepInBackground(bool),
+    ConfigChanged(Config),
     TogglePlayPause,
     Play,
     Pause,
     Stop,
+    ToggleStopAfterCurrent,
+    SetStopAfterCurrent(bool),
     Next,
     Previous,
     SelectTrack(u64),
     RemoveTrack(u64),
+    RemoveTracks(Vec<u64>),
+    RemoveSelectedTracks,
     MoveTrack(u64, isize),
+    MoveSelectedTracks(isize),
     QueueReorder(ReorderEvent<u64>),
+    SetSelection(Vec<u64>),
+    ToggleTrackSelected(u64),
+    SelectTrackRange(u64),
+    SelectAllTracks,
+    ClearSelection,
     ClearQueue,
+    Undo,
     ToggleShuffle,
     CycleRepeat,
     SetVolume(f32),
@@ -193,6 +163,10 @@ pub enum Message {
     CancelScrub,
     SeekBy(i64),
     ToggleQueue,
+    SetPlaylistVisible(bool),
+    TogglePlaylistDetached,
+    SetPlaylistDetached(bool),
+    SetExpandedHeight(u32),
     StageSized(f32, f32),
     WindowChanged(WindowGeometry),
     SpectrumTick,
@@ -201,50 +175,69 @@ pub enum Message {
     TestPlaced(&'static str, Placed),
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "top-level application state holds independent playback and playlist toggles"
+)]
 pub struct Pulse {
-    sender: Sender<Message>,
-    engine: AudioEngine,
-    mpris: MprisService,
+    pub(crate) sender: Sender<Message>,
+    pub(crate) settings: Settings,
+    pub(crate) config: Config,
+    pub(crate) engine: AudioEngine,
+    pub(crate) mpris: MprisService,
+    global_shortcuts: GlobalShortcutsService,
+    pub(crate) global_shortcuts_state: GlobalShortcutsState,
     state_file: PathBuf,
     state_saver: StateSaver,
-    cache_dir: PathBuf,
+    pub(crate) cache_dir: PathBuf,
     pub(crate) queue: Queue,
+    pub(crate) undo_stack: VecDeque<QueueSnapshot>,
+    pub(crate) selected_ids: Vec<u64>,
+    pub(crate) selection_anchor: Option<u64>,
+    pub(crate) stop_after_current: bool,
     pub(crate) spectrum_handle: LevelsHandle,
-    spectrum: SpectrumAnalyzer,
-    spectrum_timer: Option<Timer>,
-    pcm_scratch: Vec<f32>,
-    covers: HashMap<PathBuf, CoverArt>,
-    cover_blobs: HashMap<u64, Arc<[u8]>>,
-    waveforms: HashMap<PathBuf, Waveform>,
-    waveform_segments: HashMap<PathBuf, Vec<Segment>>,
+    pub(crate) spectrum: SpectrumAnalyzer,
+    pub(crate) spectrum_timer: Option<Timer>,
+    pub(crate) pcm_scratch: Vec<f32>,
+    pub(crate) covers: HashMap<PathBuf, CoverArt>,
+    pub(crate) cover_blobs: HashMap<u64, Arc<[u8]>>,
+    pub(crate) waveforms: HashMap<PathBuf, Waveform>,
+    pub(crate) waveform_segments: HashMap<PathBuf, Vec<Segment>>,
     placeholder_segments: Vec<Segment>,
-    waveform_task: Option<Task>,
-    waveform_cancel: Arc<AtomicBool>,
-    meta_cancel: Arc<AtomicBool>,
-    open_generation: u64,
-    choosing: Option<Task>,
+    pub(crate) waveform_task: Option<Task>,
+    pub(crate) waveform_cancel: Arc<AtomicBool>,
+    pub(crate) meta_cancel: Arc<AtomicBool>,
+    pub(crate) open_generation: u64,
+    pub(crate) choosing: Option<Task>,
     pub(crate) reorder: Reorder<u64>,
-    pub(crate) queue_open: bool,
+    pub(crate) playlist_visible: bool,
+    pub(crate) playlist_detached: bool,
+    pub(crate) expanded_height: Option<u32>,
     pub(crate) volume: f32,
-    last_nonzero_volume: f32,
+    pub(crate) last_nonzero_volume: f32,
     pub(crate) muted: bool,
     pub(crate) drop_state: DropState,
     pub(crate) layout: Option<StageLayout>,
-    stage_width: Option<f32>,
-    window_height: Option<f32>,
-    toolbar_height: Cell<f32>,
-    status: PlaybackStatus,
-    scrubbing: Option<f32>,
-    displayed_second: u64,
-    prev_restart_ready: bool,
-    last_position: Duration,
-    suspended: Cell<bool>,
+    pub(crate) stage_width: Option<f32>,
+    pub(crate) window_height: Option<f32>,
+    pub(crate) toolbar_height: Cell<f32>,
+    pub(crate) status: PlaybackStatus,
+    pub(crate) scrubbing: Option<f32>,
+    pub(crate) displayed_second: u64,
+    pub(crate) prev_restart_ready: bool,
+    pub(crate) last_position: Duration,
+    pub(crate) suspended: Cell<bool>,
     #[cfg(test)]
     pub(crate) test_places: HashMap<&'static str, Placed>,
 }
 
 impl Pulse {
-    fn new(sender: Sender<Message>, state_file: PathBuf, cache_dir: PathBuf) -> Self {
+    fn new(
+        sender: Sender<Message>,
+        settings: Settings,
+        state_file: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Self {
         let engine_sender = sender.remote();
         let engine = AudioEngine::start(move |event| {
             let _ = engine_sender.send(Message::Engine(event));
@@ -253,8 +246,21 @@ impl Pulse {
         let mpris = MprisService::start(move |cmd| {
             let _ = mpris_sender.send(Message::Mpris(cmd));
         });
+        let shortcuts_sender = sender.remote();
+        let global_shortcuts = GlobalShortcutsService::start(move |event| {
+            let _ = shortcuts_sender.send(Message::GlobalShortcuts(event));
+        });
         let state_saver = StateSaver::background(state_file.clone());
-        Self::with_backends(sender, engine, mpris, state_file, state_saver, cache_dir)
+        Self::with_backends(
+            sender,
+            settings,
+            engine,
+            mpris,
+            global_shortcuts,
+            state_file,
+            state_saver,
+            cache_dir,
+        )
     }
 
     #[cfg(test)]
@@ -263,33 +269,70 @@ impl Pulse {
         state_file: PathBuf,
         cache_dir: PathBuf,
     ) -> Self {
+        let settings_root = state_file
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("settings");
+        Self::new_for_test_with_settings(
+            sender,
+            Settings::in_folder(&settings_root),
+            state_file,
+            cache_dir,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_settings(
+        sender: Sender<Message>,
+        settings: Settings,
+        state_file: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Self {
         let state_saver = StateSaver::inline(state_file.clone());
         Self::with_backends(
             sender,
+            settings,
             AudioEngine::headless(),
             MprisService::disabled(),
+            GlobalShortcutsService::disabled(),
             state_file,
             state_saver,
             cache_dir,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor wires independent runtime backends for live and test modes"
+    )]
     fn with_backends(
         sender: Sender<Message>,
+        settings: Settings,
         engine: AudioEngine,
         mpris: MprisService,
+        global_shortcuts: GlobalShortcutsService,
         state_file: PathBuf,
         state_saver: StateSaver,
         cache_dir: PathBuf,
     ) -> Self {
+        let initial_config = config::load(&settings);
+        sender.set_keep_in_background(initial_config.keep_in_background);
         let mut pulse = Self {
             sender,
+            settings,
+            config: initial_config,
             engine,
             mpris,
+            global_shortcuts,
+            global_shortcuts_state: GlobalShortcutsState::default(),
             state_file,
             state_saver,
             cache_dir,
             queue: Queue::new(),
+            undo_stack: VecDeque::new(),
+            selected_ids: Vec::new(),
+            selection_anchor: None,
+            stop_after_current: false,
             spectrum_handle: LevelsHandle::new(SPECTRUM_BARS),
             spectrum: SpectrumAnalyzer::new(),
             spectrum_timer: None,
@@ -305,7 +348,9 @@ impl Pulse {
             open_generation: 0,
             choosing: None,
             reorder: Reorder::new(),
-            queue_open: false,
+            playlist_visible: false,
+            playlist_detached: false,
+            expanded_height: None,
             volume: 1.0,
             last_nonzero_volume: 1.0,
             muted: false,
@@ -329,6 +374,37 @@ impl Pulse {
 
     pub(crate) fn is_playing(&self) -> bool {
         self.status == PlaybackStatus::Playing
+    }
+
+    #[expect(dead_code, reason = "used by deck UI transport controls")]
+    pub(crate) fn playback_status(&self) -> PlaybackStatus {
+        self.status
+    }
+
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    #[expect(dead_code, reason = "used by playlist multi-select view")]
+    pub(crate) fn is_selected(&self, id: u64) -> bool {
+        self.selected_ids.contains(&id)
+    }
+
+    #[expect(dead_code, reason = "used by playlist multi-select view")]
+    pub(crate) fn selected_ids(&self) -> &[u64] {
+        &self.selected_ids
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by preferences global shortcuts section")
+    )]
+    pub(crate) fn can_configure_global_shortcuts(&self) -> bool {
+        self.global_shortcuts_state.can_configure_shortcuts
+    }
+
+    pub(crate) fn configure_global_shortcuts(&self, parent_window: impl Into<String>) {
+        self.global_shortcuts.configure(parent_window.into());
     }
 
     pub(crate) fn current_cover(&self) -> Option<&CoverArt> {
@@ -364,18 +440,14 @@ impl Pulse {
         {
             return duration.mul_f32(share.clamp(0.0, 1.0));
         }
-        if self.is_playing() {
-            self.engine.position()
-        } else {
-            self.last_position
-        }
+        self.current_position()
     }
 
     pub(crate) fn can_step_previous(&self) -> bool {
         self.queue.can_go_previous() || self.current_position() > RESTART_THRESHOLD
     }
 
-    fn current_position(&self) -> Duration {
+    pub(crate) fn current_position(&self) -> Duration {
         if self.is_playing() {
             self.engine.position()
         } else {
@@ -396,6 +468,9 @@ impl Pulse {
             self.last_nonzero_volume = self.volume;
         }
         self.muted = saved.muted;
+        self.playlist_visible = saved.playlist_visible;
+        self.playlist_detached = saved.playlist_detached;
+        self.expanded_height = saved.expanded_height.filter(|&height| height > 0);
         self.engine.set_volume(self.volume);
         self.engine.set_muted(self.muted);
         self.queue.restore(&saved);
@@ -414,21 +489,25 @@ impl Pulse {
         self.load_current(resume, false);
     }
 
-    fn persist_state(&self) {
-        let snapshot = self
+    fn persisted_snapshot(&self) -> PersistedState {
+        let mut snapshot = self
             .queue
             .snapshot(self.current_position(), self.volume, self.muted);
-        self.state_saver.save(snapshot);
+        snapshot.playlist_visible = self.playlist_visible;
+        snapshot.playlist_detached = self.playlist_detached;
+        snapshot.expanded_height = self.expanded_height;
+        snapshot
     }
 
-    fn persist_state_sync(&self) {
-        let snapshot = self
-            .queue
-            .snapshot(self.current_position(), self.volume, self.muted);
-        self.state_saver.save_sync(snapshot);
+    pub(crate) fn persist_state(&self) {
+        self.state_saver.save(self.persisted_snapshot());
     }
 
-    fn sync_mpris(&self) {
+    pub(crate) fn persist_state_sync(&self) {
+        self.state_saver.save_sync(self.persisted_snapshot());
+    }
+
+    pub(crate) fn sync_mpris(&self) {
         let current = self.queue.current();
         let duration = current.map_or(Duration::ZERO, |item| self.current_duration(item));
         let cover_path = current
@@ -452,216 +531,16 @@ impl Pulse {
         self.mpris.update(state);
     }
 
-    fn load_current(&mut self, start_position: Duration, autoplay: bool) {
-        let Some(track) = self.queue.current().cloned() else {
-            self.stop_playback();
-            return;
-        };
-        self.scrubbing = None;
-        self.last_position = start_position;
-        self.displayed_second = start_position.as_secs();
-        self.prev_restart_ready = start_position > RESTART_THRESHOLD;
-        self.status = if autoplay {
-            PlaybackStatus::Playing
-        } else {
-            PlaybackStatus::Paused
-        };
-        self.engine
-            .load(track.path.clone(), start_position, autoplay);
-        self.ensure_waveform(track.path);
-        self.update_spectrum_driver();
-        self.sync_mpris();
-        self.persist_state();
-    }
-
-    fn stop_playback(&mut self) {
-        self.cancel_waveform_task();
-        self.status = PlaybackStatus::Stopped;
-        self.scrubbing = None;
-        self.last_position = Duration::ZERO;
-        self.displayed_second = 0;
-        self.prev_restart_ready = false;
-        self.engine.stop();
-        self.park_spectrum_immediately();
-        self.sync_mpris();
-        self.persist_state();
-    }
-
-    fn cancel_meta_reads(&mut self) {
-        self.meta_cancel.store(true, Ordering::Release);
-        self.meta_cancel = Arc::new(AtomicBool::new(false));
-    }
-
-    fn cancel_waveform_task(&mut self) {
-        self.waveform_cancel.store(true, Ordering::Release);
-        self.waveform_cancel = Arc::new(AtomicBool::new(false));
-        self.waveform_task = None;
-    }
-
-    fn spawn_meta_batch(&self, mut items: Vec<(u64, PathBuf)>, priority_id: Option<u64>) {
-        if items.is_empty() {
-            return;
-        }
-        if let Some(pid) = priority_id
-            && let Some(pos) = items.iter().position(|(id, _)| *id == pid)
-            && pos > 0
-        {
-            let first = items.remove(pos);
-            items.insert(0, first);
-        }
-        let cache = self.cache_dir.clone();
-        let cancel = Arc::clone(&self.meta_cancel);
-        let remote = self.sender.remote();
-        meridian_loop::spawn_off_thread(move || {
-            let mut iter = items.into_iter();
-            if let Some((id, path)) = iter.next() {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let meta = metadata::read_track_meta(&path, Some(&cache));
-                if !remote.send(Message::MetaBatch(vec![(id, path, meta)])) {
-                    return;
-                }
-            }
-            let mut chunk = Vec::with_capacity(META_BATCH_SIZE);
-            for (id, path) in iter {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let meta = metadata::read_track_meta(&path, Some(&cache));
-                chunk.push((id, path, meta));
-                if chunk.len() >= META_BATCH_SIZE {
-                    let batch = std::mem::replace(&mut chunk, Vec::with_capacity(META_BATCH_SIZE));
-                    if !remote.send(Message::MetaBatch(batch)) {
-                        return;
-                    }
-                }
-            }
-            if !chunk.is_empty() && !cancel.load(Ordering::Acquire) {
-                let _ = remote.send(Message::MetaBatch(chunk));
-            }
-        });
-    }
-
-    fn ensure_waveform(&mut self, path: PathBuf) {
-        self.cancel_waveform_task();
-        if self.waveforms.contains_key(&path) {
-            return;
-        }
-        let cache = self.cache_dir.clone();
-        let cancel = Arc::clone(&self.waveform_cancel);
-        self.waveform_task = Some(self.sender.spawn_blocking(move || {
-            match waveform::load_or_compute_cancelable(&path, &cache, &cancel) {
-                Ok(waveform) => Message::WaveformReady { path, waveform },
-                Err(error) => {
-                    tracing::debug!("waveform decode failed for {}: {error}", path.display());
-                    Message::WaveformReady {
-                        path,
-                        waveform: None,
-                    }
-                }
-            }
-        }));
-    }
-
-    fn retain_cached_for_queue(&mut self) {
-        let queued: std::collections::HashSet<&std::path::Path> = self
-            .queue
-            .items()
-            .iter()
-            .map(|item| item.path.as_path())
-            .collect();
-        self.covers
-            .retain(|path, _| queued.contains(path.as_path()));
-        let active_hashes: std::collections::HashSet<u64> = self
-            .covers
-            .values()
-            .map(|cover| cover.content_hash)
-            .collect();
-        self.cover_blobs
-            .retain(|hash, _| active_hashes.contains(hash));
-        self.waveforms
-            .retain(|path, _| queued.contains(path.as_path()));
-        self.waveform_segments
-            .retain(|path, _| queued.contains(path.as_path()));
-    }
-
-    fn update_spectrum_driver(&mut self) {
-        if self.suspended.get() {
-            self.park_spectrum_immediately();
-            return;
-        }
-        if self.is_playing() || self.spectrum.bars().iter().any(|&v| v > 0.0) {
-            self.schedule_spectrum_tick();
-        } else {
-            self.spectrum_timer = None;
-            self.spectrum_handle.clear();
-        }
-    }
-
-    fn park_spectrum_immediately(&mut self) {
-        self.spectrum_timer = None;
-        self.spectrum.reset();
-        self.spectrum_handle.clear();
-    }
-
-    fn schedule_spectrum_tick(&mut self) {
-        self.spectrum_timer = Some(self.sender.after(SPECTRUM_TICK, Message::SpectrumTick));
-    }
-
-    fn step_spectrum(&mut self) -> bool {
-        if self.suspended.get() {
-            self.park_spectrum_immediately();
-            return false;
-        }
-        if self.is_playing() {
-            self.engine.copy_recent_pcm(&mut self.pcm_scratch);
-            let rate = self.engine.sample_rate();
-            let bars = self.spectrum.analyze(&self.pcm_scratch, rate);
-            self.spectrum_handle.set(bars);
-            self.schedule_spectrum_tick();
-
-            let pos = self.engine.position();
-            self.last_position = pos;
-            self.mpris.set_position(pos);
-            let restart_ready = pos > RESTART_THRESHOLD;
-            if restart_ready != self.prev_restart_ready {
-                self.prev_restart_ready = restart_ready;
-                self.sync_mpris();
-            }
-            let secs = pos.as_secs();
-            if secs != self.displayed_second {
-                self.displayed_second = secs;
-                return true;
-            }
-            return false;
-        }
-        let still_decaying = self.spectrum.decay();
-        if still_decaying {
-            self.spectrum_handle.set(self.spectrum.bars());
-            self.schedule_spectrum_tick();
-        } else {
-            self.spectrum_timer = None;
-            self.spectrum_handle.clear();
-        }
-        false
-    }
-
-    fn apply(&mut self, message: Message) -> bool {
+    pub(crate) fn apply(&mut self, message: Message) -> bool {
         match message {
             Message::SpectrumTick => return self.step_spectrum(),
+            Message::OpenExternal { paths, mode } => {
+                let replace = mode.unwrap_or(self.config.open_mode).replaces();
+                self.open_paths(paths, replace);
+                return false;
+            }
             Message::OpenPaths { paths, replace } => {
-                if replace {
-                    self.open_generation = self.open_generation.wrapping_add(1);
-                }
-                let generation = self.open_generation;
-                self.sender
-                    .spawn_blocking(move || Message::CollectedPaths {
-                        generation,
-                        paths: library::collect_audio_paths(&paths),
-                        replace,
-                    })
-                    .detach();
+                self.open_paths(paths, replace);
                 return false;
             }
             Message::CollectedPaths {
@@ -686,7 +565,8 @@ impl Pulse {
                 self.choosing = None;
                 match result {
                     Ok(paths) if !paths.is_empty() => {
-                        return self.apply(Message::OpenPaths { paths, replace });
+                        self.open_paths(paths, replace);
+                        return false;
                     }
                     Ok(_) => return false,
                     Err(error) => {
@@ -696,20 +576,7 @@ impl Pulse {
             }
             Message::MetaBatch(batch) => return self.apply_meta_batch(batch),
             Message::WaveformReady { path, waveform } => {
-                let Some(waveform) = waveform else {
-                    return false;
-                };
-                if !self.queue.items().iter().any(|item| item.path == path) {
-                    return false;
-                }
-                if !waveform.duration.is_zero() {
-                    self.queue
-                        .update_duration_for_path(&path, waveform.duration);
-                }
-                let segments = ui::waveform_segments(&waveform.bins);
-                self.waveform_segments.insert(path.clone(), segments);
-                self.waveforms.insert(path, waveform);
-                self.sync_mpris();
+                return self.apply_waveform_ready(path, waveform);
             }
             Message::DropHover(hovered) => {
                 let next = if hovered {
@@ -726,19 +593,25 @@ impl Pulse {
                 let had_hover = self.drop_state == DropState::Hovering;
                 self.drop_state = DropState::Idle;
                 if !paths.is_empty() {
-                    let generation = self.open_generation;
-                    self.sender
-                        .spawn_blocking(move || Message::CollectedPaths {
-                            generation,
-                            paths: library::collect_audio_paths(&paths),
-                            replace: false,
-                        })
-                        .detach();
+                    let replace = self.config.open_mode.replaces();
+                    self.open_paths(paths, replace);
                 }
                 return had_hover;
             }
             Message::Engine(event) => return self.apply_engine_event(event),
             Message::Mpris(cmd) => return self.apply_mpris_command(cmd),
+            Message::GlobalShortcuts(event) => return self.apply_global_shortcuts_event(event),
+            Message::ConfigureGlobalShortcuts => {
+                self.configure_global_shortcuts(String::new());
+                return false;
+            }
+            Message::ConfigureGlobalShortcutsFor(parent) => {
+                self.configure_global_shortcuts(parent);
+                return false;
+            }
+            Message::SetOpenMode(mode) => return self.set_open_mode(mode),
+            Message::SetKeepInBackground(keep) => return self.set_keep_in_background(keep),
+            Message::ConfigChanged(next) => return self.apply_config_changed(next),
             other => return self.apply_control(other),
         }
         true
@@ -750,6 +623,15 @@ impl Pulse {
             Message::Play => self.set_playing(true),
             Message::Pause => self.set_playing(false),
             Message::Stop => self.stop_playback(),
+            Message::ToggleStopAfterCurrent => {
+                self.stop_after_current = !self.stop_after_current;
+            }
+            Message::SetStopAfterCurrent(armed) => {
+                if self.stop_after_current == armed {
+                    return false;
+                }
+                self.stop_after_current = armed;
+            }
             Message::Next => self.go_next(false),
             Message::Previous => self.go_previous(),
             Message::ToggleShuffle => {
@@ -785,21 +667,59 @@ impl Pulse {
                     self.load_current(Duration::ZERO, true);
                 }
             }
-            Message::RemoveTrack(id) => self.remove_track(id),
+            Message::RemoveTrack(id) => return self.remove_tracks(&[id]),
+            Message::RemoveTracks(ids) => return self.remove_tracks(&ids),
+            Message::RemoveSelectedTracks => {
+                let ids = self.selected_ids.clone();
+                return self.remove_tracks(&ids);
+            }
             Message::MoveTrack(id, delta) => return self.move_track_by(id, delta),
+            Message::MoveSelectedTracks(delta) => return self.move_selected_tracks(delta),
             Message::QueueReorder(event) => return self.apply_reorder(&event),
-            Message::ClearQueue => {
-                if self.queue.is_empty() {
+            Message::SetSelection(ids) => return self.set_selection(ids),
+            Message::ToggleTrackSelected(id) => return self.toggle_track_selected(id),
+            Message::SelectTrackRange(id) => return self.select_track_range(id),
+            Message::SelectAllTracks => return self.select_all_tracks(),
+            Message::ClearSelection => return self.clear_selection(),
+            Message::ClearQueue => return self.clear_queue(),
+            Message::Undo => return self.undo_queue(),
+            other => return self.apply_window_message(other),
+        }
+        true
+    }
+
+    fn apply_window_message(&mut self, message: Message) -> bool {
+        match message {
+            Message::ToggleQueue => {
+                self.playlist_visible = !self.playlist_visible;
+                self.persist_state();
+            }
+            Message::SetPlaylistVisible(visible) => {
+                if self.playlist_visible == visible {
                     return false;
                 }
-                self.open_generation = self.open_generation.wrapping_add(1);
-                self.cancel_meta_reads();
-                self.queue.clear();
-                self.retain_cached_for_queue();
-                self.stop_playback();
-                self.sender.toast(tr!("toast-queue-cleared"));
+                self.playlist_visible = visible;
+                self.persist_state();
             }
-            Message::ToggleQueue => self.queue_open = !self.queue_open,
+            Message::TogglePlaylistDetached => {
+                self.playlist_detached = !self.playlist_detached;
+                self.persist_state();
+            }
+            Message::SetPlaylistDetached(detached) => {
+                if self.playlist_detached == detached {
+                    return false;
+                }
+                self.playlist_detached = detached;
+                self.persist_state();
+            }
+            Message::SetExpandedHeight(height) => {
+                let next = (height > 0).then_some(height);
+                if self.expanded_height == next {
+                    return false;
+                }
+                self.expanded_height = next;
+                self.persist_state();
+            }
             Message::StageSized(width, height) => return self.apply_stage_sized(width, height),
             Message::WindowChanged(geometry) => return self.apply_window_changed(&geometry),
             Message::CloseRequested => {
@@ -815,438 +735,6 @@ impl Pulse {
             _ => return false,
         }
         true
-    }
-
-    fn add_collected(&mut self, paths: Vec<PathBuf>, replace: bool) {
-        if paths.is_empty() {
-            self.sender.toast(tr!("toast-no-audio-found"));
-            return;
-        }
-        let was_empty = self.queue.is_empty();
-        let added = if replace {
-            self.cancel_meta_reads();
-            let added = self.queue.replace(paths, 0);
-            self.retain_cached_for_queue();
-            added
-        } else {
-            self.queue.append(paths)
-        };
-        let to_read: Vec<(u64, PathBuf)> = self
-            .queue
-            .items()
-            .iter()
-            .filter(|item| added.contains(&item.id))
-            .map(|item| (item.id, item.path.clone()))
-            .collect();
-        let priority_id = self.queue.current().map(|item| item.id);
-        self.spawn_meta_batch(to_read, priority_id);
-        if replace || was_empty {
-            self.load_current(Duration::ZERO, true);
-        } else {
-            self.sync_mpris();
-            self.persist_state();
-        }
-    }
-
-    fn open_chooser(&mut self, folder: bool, replace: bool) {
-        let asked = if folder {
-            files::Asked::new(tr!("dialog-open-folder")).folder(true)
-        } else {
-            files::Asked::new(tr!("dialog-open-files"))
-                .multiple(true)
-                .filter(tr!("filter-audio"), ["audio/*"])
-        };
-        self.choosing = Some(self.sender.spawn(async move {
-            let result = files::open(asked).await.map_err(|err| err.to_string());
-            Message::Chosen { replace, result }
-        }));
-    }
-
-    fn apply_meta_batch(&mut self, batch: Vec<(u64, PathBuf, TrackMeta)>) -> bool {
-        let current_id = self.queue.current().map(|item| item.id);
-        let mut current_touched = false;
-        for (id, path, meta) in batch {
-            if current_id == Some(id) {
-                current_touched = true;
-            }
-            self.queue
-                .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
-            if let Some(mut cover) = meta.cover {
-                let shared_bytes = self
-                    .cover_blobs
-                    .entry(cover.content_hash)
-                    .or_insert_with(|| Arc::clone(&cover.bytes));
-                cover.bytes = Arc::clone(shared_bytes);
-                self.covers.insert(path, cover);
-            }
-        }
-        if current_touched {
-            self.sync_mpris();
-        }
-        current_touched || self.queue_open
-    }
-
-    fn apply_engine_event(&mut self, event: EngineEvent) -> bool {
-        match event {
-            EngineEvent::Loaded {
-                generation,
-                duration,
-            } => {
-                if generation != self.engine.generation() {
-                    return false;
-                }
-                if let (Some(dur), Some(cur)) = (duration, self.queue.current()) {
-                    let path = cur.path.clone();
-                    self.queue.update_duration_for_path(&path, dur);
-                }
-                self.sync_mpris();
-                true
-            }
-            EngineEvent::TrackEnded { generation } => {
-                if generation != self.engine.generation() {
-                    return false;
-                }
-                self.go_next(true);
-                true
-            }
-            EngineEvent::Error {
-                generation,
-                message,
-            } => {
-                if generation != self.engine.generation() {
-                    return false;
-                }
-                self.status = PlaybackStatus::Paused;
-                self.update_spectrum_driver();
-                let name = self
-                    .queue
-                    .current()
-                    .map_or_else(String::new, |item| item.title.clone());
-                self.sender
-                    .toast(tr!("toast-cannot-open", name = name, error = message));
-                self.sync_mpris();
-                true
-            }
-        }
-    }
-
-    fn apply_mpris_command(&mut self, cmd: MprisCommand) -> bool {
-        match cmd {
-            MprisCommand::Play => self.set_playing(true),
-            MprisCommand::Pause => self.set_playing(false),
-            MprisCommand::PlayPause => self.toggle_play_pause(),
-            MprisCommand::Stop => self.stop_playback(),
-            MprisCommand::Next => self.go_next(false),
-            MprisCommand::Previous => self.go_previous(),
-            MprisCommand::SeekOffsetUs(offset_us) => self.seek_by_micros(offset_us),
-            MprisCommand::SetPosition(pos) => self.seek_to(pos),
-            MprisCommand::SetVolume(vol) => self.set_volume(vol, true),
-            MprisCommand::SetShuffle(enabled) => {
-                self.queue.set_shuffle(enabled);
-                self.sync_mpris();
-                self.persist_state();
-            }
-            MprisCommand::SetRepeat(mode) => {
-                self.queue.set_repeat(mode);
-                self.sync_mpris();
-                self.persist_state();
-            }
-            MprisCommand::OpenUri(uri) => {
-                if let Some(path) = library::path_of(&uri) {
-                    return self.apply(Message::OpenPaths {
-                        paths: vec![path],
-                        replace: true,
-                    });
-                }
-                return false;
-            }
-            MprisCommand::Raise => {
-                self.sender.raise();
-                return false;
-            }
-            MprisCommand::Quit => {
-                self.persist_state_sync();
-                self.sender.close();
-                return false;
-            }
-        }
-        true
-    }
-
-    fn toggle_play_pause(&mut self) {
-        if self.queue.is_empty() {
-            return;
-        }
-        self.set_playing(!self.is_playing());
-    }
-
-    fn set_playing(&mut self, play: bool) {
-        if self.queue.is_empty() {
-            return;
-        }
-        if self.status == PlaybackStatus::Stopped && play {
-            self.load_current(Duration::ZERO, true);
-            return;
-        }
-        self.status = if play {
-            PlaybackStatus::Playing
-        } else {
-            PlaybackStatus::Paused
-        };
-        if play {
-            self.engine.play();
-        } else {
-            self.last_position = self.engine.position();
-            self.engine.pause();
-            self.persist_state();
-        }
-        self.update_spectrum_driver();
-        self.sync_mpris();
-    }
-
-    fn go_next(&mut self, auto_advance: bool) {
-        if self.queue.advance_next(auto_advance).is_some() {
-            self.load_current(Duration::ZERO, true);
-        } else {
-            self.status = PlaybackStatus::Stopped;
-            self.last_position = Duration::ZERO;
-            self.displayed_second = 0;
-            self.engine.pause();
-            self.update_spectrum_driver();
-            self.sync_mpris();
-            self.persist_state();
-        }
-    }
-
-    fn go_previous(&mut self) {
-        if self.current_position() > RESTART_THRESHOLD {
-            self.seek_to(Duration::ZERO);
-            return;
-        }
-        if self.queue.step_previous().is_some() {
-            self.load_current(Duration::ZERO, true);
-        } else if self.queue.current().is_some() {
-            self.seek_to(Duration::ZERO);
-        }
-    }
-
-    fn remove_track(&mut self, id: u64) {
-        let was_playing = self.is_playing();
-        let current_changed = self.queue.remove_id(id);
-        self.retain_cached_for_queue();
-        if current_changed {
-            self.load_current(Duration::ZERO, was_playing);
-        } else {
-            self.sync_mpris();
-            self.persist_state();
-        }
-    }
-
-    fn move_track_by(&mut self, id: u64, delta: isize) -> bool {
-        let Some(pos) = self.queue.items().iter().position(|item| item.id == id) else {
-            return false;
-        };
-        let Some(target) = pos.checked_add_signed(delta) else {
-            return false;
-        };
-        if !self.queue.move_item(pos, target) {
-            return false;
-        }
-        self.sync_mpris();
-        self.persist_state();
-        true
-    }
-
-    fn apply_reorder(&mut self, event: &ReorderEvent<u64>) -> bool {
-        let ids: Vec<u64> = self.queue.items().iter().map(|item| item.id).collect();
-        if let Some(drop) = self.reorder.update_list(event, &ids)
-            && let ReorderTarget::Slot { index, .. } = drop.target
-            && self.queue.move_id_to(drop.item, index)
-        {
-            self.sync_mpris();
-            self.persist_state();
-        }
-        true
-    }
-
-    fn set_volume(&mut self, volume: f32, persist: bool) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.volume = clamped;
-        if clamped > 0.001 {
-            self.last_nonzero_volume = clamped;
-            if self.muted {
-                self.muted = false;
-                self.engine.set_muted(false);
-            }
-        }
-        self.engine.set_volume(clamped);
-        self.sync_mpris();
-        if persist {
-            self.persist_state();
-        }
-    }
-
-    fn toggle_mute(&mut self) {
-        if !self.muted && self.volume <= 0.001 {
-            let restored = self.last_nonzero_volume.clamp(0.1, 1.0);
-            self.volume = restored;
-            self.engine.set_volume(restored);
-            self.engine.set_muted(false);
-        } else {
-            self.muted = !self.muted;
-            if !self.muted && self.volume <= 0.001 {
-                let restored = self.last_nonzero_volume.clamp(0.1, 1.0);
-                self.volume = restored;
-                self.engine.set_volume(restored);
-            }
-            self.engine.set_muted(self.muted);
-        }
-        self.sync_mpris();
-        self.persist_state();
-    }
-
-    fn apply_scrub(&mut self, share: f32, held: bool) {
-        if !share.is_finite() {
-            return;
-        }
-        let Some(track) = self.queue.current() else {
-            return;
-        };
-        let duration = self.current_duration(track);
-        if duration.is_zero() {
-            return;
-        }
-        let share = share.clamp(0.0, 1.0);
-        if held {
-            self.scrubbing = Some(share);
-        } else {
-            self.scrubbing = None;
-            let target = duration.mul_f32(share);
-            self.seek_to(target);
-        }
-    }
-
-    fn seek_relative(&mut self, delta_secs: i64) {
-        let Some(track) = self.queue.current() else {
-            return;
-        };
-        let duration = self.current_duration(track);
-        let current = self.current_position();
-        let target = if delta_secs >= 0 {
-            let advanced = current.saturating_add(Duration::from_secs(delta_secs.unsigned_abs()));
-            if duration.is_zero() {
-                advanced
-            } else {
-                advanced.min(duration)
-            }
-        } else {
-            current.saturating_sub(Duration::from_secs(delta_secs.unsigned_abs()))
-        };
-        self.seek_to(target);
-    }
-
-    fn seek_by_micros(&mut self, offset_us: i64) {
-        let Some(track) = self.queue.current() else {
-            return;
-        };
-        let duration = self.current_duration(track);
-        let current = self.current_position();
-        let target = if offset_us >= 0 {
-            let advanced = current.saturating_add(Duration::from_micros(offset_us.unsigned_abs()));
-            if duration.is_zero() {
-                advanced
-            } else {
-                advanced.min(duration)
-            }
-        } else {
-            current.saturating_sub(Duration::from_micros(offset_us.unsigned_abs()))
-        };
-        self.seek_to(target);
-    }
-
-    fn seek_to(&mut self, position: Duration) {
-        let duration = self
-            .queue
-            .current()
-            .map_or(Duration::ZERO, |track| self.current_duration(track));
-        let clamped = if duration.is_zero() {
-            position
-        } else {
-            position.min(duration)
-        };
-        self.last_position = clamped;
-        self.displayed_second = clamped.as_secs();
-        self.prev_restart_ready = clamped > RESTART_THRESHOLD;
-        self.engine.seek(clamped);
-        self.mpris.notify_seeked(clamped);
-        self.sync_mpris();
-    }
-
-    fn apply_stage_sized(&mut self, width: f32, height: f32) -> bool {
-        if width.is_finite() && width > 0.0 {
-            self.stage_width = Some(width);
-        }
-        let page_height = self.window_height.map_or(height, |window_h| {
-            (window_h - self.toolbar_height.get()).max(0.0)
-        });
-        self.update_layout(width, page_height)
-    }
-
-    fn apply_window_changed(&mut self, geometry: &WindowGeometry) -> bool {
-        let was = self.suspended.replace(geometry.state.suspended);
-        if was != geometry.state.suspended {
-            self.update_spectrum_driver();
-        }
-        if !geometry.height.is_finite() || geometry.height <= 0.0 {
-            return false;
-        }
-        self.window_height = Some(geometry.height);
-        if geometry.width.is_finite() && geometry.width > 0.0 {
-            self.stage_width = Some(if self.queue_open {
-                self.stage_width
-                    .map_or(geometry.width, |w| w.min(geometry.width))
-            } else {
-                geometry.width
-            });
-        }
-        let width = self.stage_width.unwrap_or(geometry.width);
-        let page_height = (geometry.height - self.toolbar_height.get()).max(0.0);
-        self.update_layout(width, page_height)
-    }
-
-    fn update_layout(&mut self, width: f32, page_height: f32) -> bool {
-        let next_layout = StageLayout::from_page_size(width, page_height);
-        if self.layout == Some(next_layout) {
-            return false;
-        }
-        self.layout = Some(next_layout);
-        true
-    }
-
-    pub(crate) fn resolved_layout(&self, cx: &Context) -> StageLayout {
-        let toolbar_h = meridian_toolkit::toolbar_height(cx.style().corner_scale);
-        self.toolbar_height.set(toolbar_h);
-        let window_size = cx.size();
-        let window_h = window_size.map(|(_, h)| h).or(self.window_height);
-        let width = match (self.stage_width, window_size) {
-            (Some(stage_w), Some((win_w, _))) => stage_w.min(win_w),
-            (Some(stage_w), None) => stage_w,
-            (None, Some((win_w, _))) => win_w,
-            (None, None) => return self.layout.unwrap_or_default(),
-        };
-        if let Some(height) = window_h {
-            let page_height = (height - toolbar_h).max(0.0);
-            StageLayout::from_page_size(width, page_height)
-        } else {
-            StageLayout {
-                compact_width: width.is_finite() && width > 0.0 && width <= COMPACT_PAGE_WIDTH_MAX,
-                height_tier: self.layout.map_or(HeightTier::Regular, |l| l.height_tier),
-            }
-        }
     }
 
     fn page(&self, cx: &Context) -> Page<Message> {
@@ -1275,11 +763,17 @@ impl Pulse {
                 Message::ChooseFolder { replace: false },
             ),
         ];
-        if self.queue.is_empty() {
+        if self.queue.is_empty() && !self.can_undo() {
             return vec![open_section];
         }
-        let queue_section =
-            vec![MenuItem::new(tr!("action-clear-queue"), Message::ClearQueue).destructive()];
+        let mut queue_section = Vec::new();
+        if self.can_undo() {
+            queue_section.push(MenuItem::new(tr!("action-undo"), Message::Undo));
+        }
+        if !self.queue.is_empty() {
+            queue_section
+                .push(MenuItem::new(tr!("action-clear-queue"), Message::ClearQueue).destructive());
+        }
         vec![open_section, queue_section]
     }
 
@@ -1301,12 +795,14 @@ impl Pulse {
             pair(tr!("action-mute"), &["m"]),
             pair(tr!("action-shuffle"), &["s"]),
             pair(tr!("shortcut-cycle-repeat"), &["r"]),
+            pair(tr!("action-stop-after-current"), &["<Control><Shift>s"]),
         ];
         let queue_keys = vec![
             pair(tr!("action-open-files"), &["<Control>o"]),
             pair(tr!("action-open-folder"), &["<Control><Shift>o"]),
             pair(tr!("shortcut-toggle-queue"), &["F8"]),
             pair(tr!("action-clear-queue"), &["<Control>l"]),
+            pair(tr!("action-undo"), &["<Control>z"]),
         ];
         vec![
             ShortcutSection {
@@ -1332,6 +828,14 @@ impl App for Pulse {
         self.apply(message)
     }
 
+    fn subscriptions(&self, _cx: &Context) -> Vec<Subscription<Message>> {
+        vec![
+            self.settings
+                .followed::<Config>()
+                .map(Message::ConfigChanged),
+        ]
+    }
+
     fn body(&self, cx: &Context) -> Body<Message> {
         let suspended = cx.suspended();
         self.suspended.set(suspended);
@@ -1353,7 +857,7 @@ impl App for Pulse {
         });
         let seek_secs = i64::try_from(SEEK_STEP.as_secs()).unwrap_or(5);
 
-        let queue_label = if self.queue_open {
+        let queue_label = if self.playlist_visible {
             tr!("action-hide-queue")
         } else {
             tr!("action-show-queue")
@@ -1365,7 +869,7 @@ impl App for Pulse {
             .info(ui::queue_panel(self))
             .info_label(queue_label)
             .info_width(QUEUE_PANEL_MIN, QUEUE_PANEL_MAX)
-            .info_open(self.queue_open, Message::ToggleQueue)
+            .info_open(self.playlist_visible, Message::ToggleQueue)
             .over(lifted)
             .on_window_change(Message::WindowChanged)
             .on_close(Message::CloseRequested)
@@ -1379,9 +883,11 @@ impl App for Pulse {
             .shortcut("m", Message::ToggleMute)
             .shortcut("s", Message::ToggleShuffle)
             .shortcut("r", Message::CycleRepeat)
+            .shortcut("<Control><Shift>s", Message::ToggleStopAfterCurrent)
             .shortcut("<Control>o", Message::ChooseFiles { replace: true })
             .shortcut("<Control><Shift>o", Message::ChooseFolder { replace: true })
             .shortcut("<Control>l", Message::ClearQueue)
+            .shortcut("<Control>z", Message::Undo)
     }
 }
 
