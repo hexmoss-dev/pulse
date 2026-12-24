@@ -1,9 +1,12 @@
 [Desktop Entry]
 Name=Audio Player
+Name[ru]=Аудиопроигрыватель
 Name[uk]=Аудіопрогравач
 GenericName=Audio Player
+GenericName[ru]=Аудиопроигрыватель
 GenericName[uk]=Аудіопрогравач
 Comment=Play audio
+Comment[ru]=Слушайте аудио
 Comment[uk]=Слухайте аудіо
 Exec=pulse %U
 Icon=org.hexmoss.Pulse
@@ -11,6 +14,7 @@ Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;
 Keywords=Pulse;Audio;Music;Player;Sound;Waveform;Spectrum;
+Keywords[ru]=Pulse;Audio;Music;Player;Sound;Waveform;Spectrum;аудио;музыка;проигрыватель;звук;спектр;
 Keywords[uk]=Pulse;Audio;Music;Player;Sound;аудіо;музика;програвач;звук;спектр;
 MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/mp4;audio/aac;audio/x-aac;audio/wav;audio/x-wav;audio/x-matroska;audio/webm;
 StartupNotify=true
