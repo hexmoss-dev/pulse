@@ -2,34 +2,73 @@
 
 ## Opening audio
 
-    pulse                                # restore the saved queue
-    pulse track.flac                     # replace the queue with one file
-    pulse ~/Music/Album                  # replace the queue with a folder of tracks
+    pulse                                # restore the saved playlist
+    pulse track.flac                     # open one file as Default Action says
+    pulse ~/Music/Album                  # open a folder of tracks as Default Action says
+    pulse --replace track.flac           # replace the playlist, whatever Default Action says
+    pulse --append ~/Music/Album         # add to the playlist, whatever Default Action says
 
-You can open files or folders from the window menu, with `Ctrl+O` (Open Files) or `Ctrl+Shift+O` (Open Folder), or choose Add Files and Add Folder to append to the current queue.
+Files and folders given on the command line, opened from other apps, or dropped on either Pulse window replace the playlist or are added to it as the Default Action preference says. `--replace` and `--append` override it for one launch; the last of them given wins. When Pulse is already running, a second launch hands its files to the running window.
 
-Dropping audio files or folders onto the window appends them to the queue. Folders are scanned recursively up to 8 levels deep in natural name order (skipping symlink cycles). Supported formats are MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, MP4 audio, Matroska (`.mka`), and WebM audio.
+The window menu has Open Files and Open Folder (`Ctrl+O`, `Ctrl+Shift+O`), which replace the playlist, and Add Files and Add Folder, which add to it. The `+` button on the toolbar adds files too.
+
+Folders are scanned recursively up to 8 levels deep in natural name order (skipping symlink cycles). Supported formats are MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, MP4 audio, Matroska (`.mka`), and WebM audio.
 
 Track title, artist, album, duration, and embedded cover art are read from file tags, falling back to the filename and a placeholder icon when absent.
 
-## Waveform, spectrum, and playback
+## The player
 
-- The whole track's waveform acts as the seek bar. Clicking or dragging anywhere along the waveform seeks to that position, with the played portion drawn in the accent color.
-- Waveforms decode once in the background and are cached on disk keyed by file path, modification time, and size, so reopening a track is immediate.
-- Above the waveform, a live frequency spectrum renders on the GPU while playing and stops drawing when paused or when the window is hidden.
-- Pressing Previous (`Ctrl+Left`) restarts the current track when playback is more than 3 seconds in, and moves to the previous track otherwise.
+The top of the window is the player. It stays the same compact size whether the playlist is shown or not:
 
-## Queue and desktop controls
+- The track playing, with its cover art, title, and artist and album. A Stops After This Track badge shows while Stop After Current Track is on.
+- A live frequency spectrum, drawn on the GPU while playing and stopped while paused or while the window is hidden.
+- The whole track's waveform, which is the seek bar: clicking or dragging anywhere along it seeks there, and the played part is drawn in the accent color. Waveforms decode once in the background and are cached on disk by file path, modification time, and size, so reopening a track is immediate.
+- Shuffle, Previous, Play or Pause, Next, Repeat (off, repeat playlist, repeat one), and Stop After Current Track, then Mute and the volume slider. In windows narrower than 420 pixels the volume slider moves under the other buttons.
 
-Press `F8` or choose Show Queue / Hide Queue in the window menu to show or hide the queue panel. In the queue panel you can:
+Pressing Previous (`Ctrl+Left`) restarts the current track when playback is more than 3 seconds in, and moves to the previous track otherwise.
 
-- Click a track to play it, or remove individual tracks.
-- Drag rows to reorder them, or press `Alt+Up` and `Alt+Down` on a focused row.
-- Toggle shuffle (`S`), cycle repeat mode (`R`: off, repeat queue, repeat one), or clear the queue (`Ctrl+L`).
+## The playlist
+
+The playlist button on the toolbar, or `F8`, shows or hides the playlist under the player. Hidden, the window shrinks to the player's height; shown again, it grows back to the height it had with the playlist.
+
+The playlist's header shows how many tracks it holds, and has Select Tracks, Clear Playlist, and Detach Playlist. Each row has a drag handle at its start, its title, artist, and duration, and a Track Actions menu with Move Up, Move Down, and Remove from Playlist. The track playing is highlighted.
+
+With a mouse or touchpad:
+
+- Click a row to select it, `Ctrl`+click to add or remove a row from the selection, and `Shift`+click to select the rows up to it.
+- Double-click a row to play it.
+- Drag rows by their handles to reorder them. Dragging a selected row moves all the selected rows together.
+
+With a touchscreen, tapping a row plays it. Select Tracks starts choosing rows: each row shows a check, tapping or clicking a row chooses it or lets it go, and the header counts the rows chosen. A bar at the bottom of the playlist moves the chosen rows up or down, removes them, or ends choosing with Done (as `Escape` does).
+
+## A playlist window of its own
+
+Detach Playlist, or dragging the playlist's header off the window, moves the playlist into a window of its own, and the main window shrinks to the player. The playlist window has the same rows and header, with Add Files, Select Tracks, and Attach Playlist on its toolbar.
+
+Attach Playlist, dragging the playlist window's header onto the main window, or closing the playlist window (its close button or `Ctrl+W`) puts the playlist back under the player. `Ctrl+Q` in either window, or closing the main window, saves the playlist and quits Pulse. Pulse reopens with the playlist shown, hidden, or in its own window as it was.
+
+## Preferences
+
+Preferences in the window menu sets:
+
+- Default Action: whether files opened from other apps or dropped on a window replace the playlist or are added to it.
+- Keep in Background: open files from other apps without bringing the window forward.
+- Global Shortcuts: Pulse offers Play, Pause, Stop, Previous Track, Next Track, and Stop After Current Track as global shortcuts with no keys set, so they never take keys from other apps. Configure Global Shortcuts opens the system's dialog to choose keys where the desktop supports it; elsewhere the keys are set in system settings.
+
+The first two are saved in `$XDG_CONFIG_HOME/org.hexmoss.Pulse/config.toml` (defaults to `~/.config/org.hexmoss.Pulse/config.toml`), which Pulse follows while it runs:
+
+```toml
+open-mode = "append"          # or "replace", the default
+keep-in-background = true     # false by default
+```
+
+## Desktop controls
 
 Pulse registers on the session bus as `org.mpris.MediaPlayer2.pulse`, so desktop media controls and the lock screen show track metadata and cover art and control playback.
 
 ## Keyboard shortcuts
+
+Both windows take these keys.
 
 | Action | Shortcut |
 | --- | --- |
@@ -38,19 +77,25 @@ Pulse registers on the session bus as `org.mpris.MediaPlayer2.pulse`, so desktop
 | Seek backward 5 seconds | `Left` |
 | Next track | `Ctrl+Right` |
 | Previous track | `Ctrl+Left` |
-| Raise volume | `Up` |
-| Lower volume | `Down` |
+| Raise volume | `=`, `+`, keypad `+`, `Ctrl+Up` |
+| Lower volume | `-`, keypad `-`, `Ctrl+Down` |
 | Mute or unmute | `M` |
 | Toggle shuffle | `S` |
 | Cycle repeat mode | `R` |
+| Stop after current track | `Ctrl+Shift+S` |
 | Open files | `Ctrl+O` |
 | Open folder | `Ctrl+Shift+O` |
-| Show or hide queue panel | `F8` |
-| Clear queue | `Ctrl+L` |
-| Move track up or down in queue | `Alt+Up`, `Alt+Down` |
+| Show or hide the playlist | `F8` |
+| Select the previous or next track | `Up`, `Down` |
+| Play the selected track | `Enter` |
+| Move the selected tracks up or down | `Alt+Up`, `Alt+Down` |
+| Remove the selected tracks | `Delete` |
+| Clear the playlist | `Ctrl+L` |
+| Undo replacing or clearing the playlist | `Ctrl+Z` |
+| Quit | `Ctrl+Q` |
 
 ## State and cache paths
 
-- Queue, current track, playback position, volume, shuffle, and repeat mode are saved in `$XDG_STATE_HOME/org.hexmoss.Pulse/state.json` (defaults to `~/.local/state/org.hexmoss.Pulse/state.json`).
+- The playlist, current track, playback position, volume, shuffle and repeat modes, whether the playlist is shown or in its own window, and the window's height with the playlist are saved in `$XDG_STATE_HOME/org.hexmoss.Pulse/state.json` (defaults to `~/.local/state/org.hexmoss.Pulse/state.json`).
 - Computed track waveforms are cached under `$XDG_CACHE_HOME/org.hexmoss.Pulse` (defaults to `~/.cache/org.hexmoss.Pulse`).
 - Set `RUST_LOG=debug` to enable diagnostic logging on stderr.

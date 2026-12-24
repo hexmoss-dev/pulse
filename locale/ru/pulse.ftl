@@ -14,9 +14,14 @@ action-open-files = Открыть файлы…
 action-open-folder = Открыть папку…
 action-add-files = Добавить файлы…
 action-add-folder = Добавить папку…
-action-clear-queue = Очистить очередь
-action-show-queue = Показать очередь
-action-hide-queue = Скрыть очередь
+action-clear-playlist = Очистить список воспроизведения
+action-show-playlist = Показать список воспроизведения
+action-hide-playlist = Скрыть список воспроизведения
+action-detach-playlist = Открепить список воспроизведения
+action-attach-playlist = Прикрепить список воспроизведения
+action-select-tracks = Выбрать треки
+action-done = Готово
+action-preferences = Параметры
 action-track-actions = Действия с треком
 action-play = Воспроизвести
 action-pause = Пауза
@@ -27,19 +32,21 @@ action-previous = Предыдущий трек
 action-next = Следующий трек
 action-shuffle = Перемешать
 action-repeat-off = Без повтора
-action-repeat-queue = Повторять очередь
+action-repeat-queue = Повторять список воспроизведения
 action-repeat-one = Повторять трек
 action-mute = Выключить звук
 action-unmute = Включить звук
-action-remove-track = Убрать из очереди
+action-remove-track = Убрать из списка воспроизведения
+action-remove-selected = Убрать
 action-move-up = Переместить выше
 action-move-down = Переместить ниже
+action-configure-shortcuts = Настроить глобальные сочетания
 
 dialog-open-files = Открыть аудиофайлы
 dialog-open-folder = Открыть папку с аудио
 filter-audio = Аудиофайлы
 
-queue-heading = Далее в очереди
+playlist-heading = Список воспроизведения
 queue-track-count =
     { $count ->
         [one] { $count } трек
@@ -47,23 +54,46 @@ queue-track-count =
         [many] { $count } треков
        *[other] { $count } треков
     }
+playlist-selected-count = Выбрано: { $count }
+stop-after-badge = Остановка после этого трека
 
 waveform-accessible-name = Позиция воспроизведения
 spectrum-accessible-name = Спектр аудио в реальном времени
 volume-accessible-name = Громкость
 unknown-artist = Неизвестный исполнитель
 
+preferences-general = Общие
+preferences-opening = Открытие файлов
+preferences-open-mode = Действие по умолчанию
+preferences-open-mode-description = Для файлов, открытых из других приложений или перетащенных в окно
+open-mode-replace = Заменить список воспроизведения
+open-mode-append = Добавить в список воспроизведения
+preferences-keep-in-background = Оставлять в фоне
+preferences-keep-in-background-description = Открывать файлы из других приложений, не выводя окно на передний план
+preferences-global-shortcuts = Глобальные сочетания клавиш
+global-shortcuts-connecting = Проверка поддержки глобальных сочетаний…
+global-shortcuts-ready = Управляйте воспроизведением клавишами, которые работают в любом приложении.
+global-shortcuts-fixed = Клавиши воспроизведения задаются в системных параметрах.
+global-shortcuts-declined = Клавиши воспроизведения отклонены.
+global-shortcuts-unavailable = Глобальные сочетания недоступны в этой системе.
+
 shortcut-section-playback = Воспроизведение
-shortcut-section-queue = Очередь
+shortcut-section-playlist = Список воспроизведения
 shortcut-play-pause = Воспроизвести / пауза
 shortcut-seek-forward = Перемотать вперёд
 shortcut-seek-backward = Перемотать назад
 shortcut-volume-up = Увеличить громкость
 shortcut-volume-down = Уменьшить громкость
 shortcut-cycle-repeat = Сменить режим повтора
-shortcut-toggle-queue = Показать / скрыть очередь
+shortcut-toggle-playlist = Показать / скрыть список воспроизведения
+shortcut-select-previous = Выбрать предыдущий трек
+shortcut-select-next = Выбрать следующий трек
+shortcut-play-selected = Воспроизвести выбранный трек
+shortcut-move-selected-up = Переместить выбранные треки выше
+shortcut-move-selected-down = Переместить выбранные треки ниже
+shortcut-remove-selected = Убрать выбранные треки
 
 toast-no-audio-found = Поддерживаемые аудиофайлы не найдены
 toast-cannot-open = Не удалось воспроизвести «{ $name }»: { $error }
 toast-cannot-choose = Не удалось открыть выбор файлов: { $error }
-toast-queue-cleared = Очередь очищена
+toast-playlist-cleared = Список воспроизведения очищен

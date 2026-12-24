@@ -14,9 +14,14 @@ action-open-files = Open Files…
 action-open-folder = Open Folder…
 action-add-files = Add Files…
 action-add-folder = Add Folder…
-action-clear-queue = Clear Queue
-action-show-queue = Show Queue
-action-hide-queue = Hide Queue
+action-clear-playlist = Clear Playlist
+action-show-playlist = Show Playlist
+action-hide-playlist = Hide Playlist
+action-detach-playlist = Detach Playlist
+action-attach-playlist = Attach Playlist
+action-select-tracks = Select Tracks
+action-done = Done
+action-preferences = Preferences
 action-track-actions = Track Actions
 action-play = Play
 action-pause = Pause
@@ -27,41 +32,66 @@ action-previous = Previous Track
 action-next = Next Track
 action-shuffle = Shuffle
 action-repeat-off = Repeat Off
-action-repeat-queue = Repeat Queue
+action-repeat-queue = Repeat Playlist
 action-repeat-one = Repeat One
 action-mute = Mute
 action-unmute = Unmute
-action-remove-track = Remove from Queue
+action-remove-track = Remove from Playlist
+action-remove-selected = Remove
 action-move-up = Move Up
 action-move-down = Move Down
+action-configure-shortcuts = Configure Global Shortcuts
 
 dialog-open-files = Open Audio Files
 dialog-open-folder = Open Audio Folder
 filter-audio = Audio Files
 
-queue-heading = Up Next
+playlist-heading = Playlist
 queue-track-count =
     { $count ->
         [one] { $count } track
        *[other] { $count } tracks
     }
+playlist-selected-count = { $count } Selected
+stop-after-badge = Stops After This Track
 
 waveform-accessible-name = Seek position
 spectrum-accessible-name = Live audio spectrum
 volume-accessible-name = Volume
 unknown-artist = Unknown Artist
 
+preferences-general = General
+preferences-opening = Opening Files
+preferences-open-mode = Default Action
+preferences-open-mode-description = For files opened from other apps or dropped on a window
+open-mode-replace = Replace Playlist
+open-mode-append = Add to Playlist
+preferences-keep-in-background = Keep in Background
+preferences-keep-in-background-description = Open files from other apps without bringing the window forward
+preferences-global-shortcuts = Global Shortcuts
+global-shortcuts-connecting = Checking for global shortcut support…
+global-shortcuts-ready = Control playback with keys that work in every app.
+global-shortcuts-fixed = Keys for playback are set in system settings.
+global-shortcuts-declined = Keys for playback were declined.
+global-shortcuts-unavailable = Global shortcuts are not available on this system.
+
 shortcut-section-playback = Playback
-shortcut-section-queue = Queue
+shortcut-section-playlist = Playlist
 shortcut-play-pause = Play / Pause
 shortcut-seek-forward = Seek Forward
 shortcut-seek-backward = Seek Backward
 shortcut-volume-up = Volume Up
 shortcut-volume-down = Volume Down
 shortcut-cycle-repeat = Cycle Repeat Mode
-shortcut-toggle-queue = Show / Hide Queue
+shortcut-toggle-playlist = Show / Hide Playlist
+shortcut-select-previous = Select Previous Track
+shortcut-select-next = Select Next Track
+shortcut-play-selected = Play Selected Track
+shortcut-move-selected-up = Move Selected Tracks Up
+shortcut-move-selected-down = Move Selected Tracks Down
+shortcut-remove-selected = Remove Selected Tracks
 
 toast-no-audio-found = No supported audio files found
 toast-cannot-open = Cannot play “{ $name }”: { $error }
 toast-cannot-choose = Cannot open file chooser: { $error }
-toast-queue-cleared = Queue cleared
+toast-playlist-cleared = Playlist cleared

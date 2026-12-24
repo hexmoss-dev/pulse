@@ -21,13 +21,13 @@ StartupNotify=true
 Actions=replace;append;
 
 [Desktop Action replace]
-Name=Play and Replace Queue
-Name[ru]=Воспроизвести с заменой очереди
-Name[uk]=Відтворити із заміною черги
+Name=Play and Replace Playlist
+Name[ru]=Воспроизвести с заменой списка воспроизведения
+Name[uk]=Відтворити із заміною списку відтворення
 Exec=pulse --replace %U
 
 [Desktop Action append]
-Name=Add to Queue
-Name[ru]=Добавить в очередь
-Name[uk]=Додати до черги
+Name=Add to Playlist
+Name[ru]=Добавить в список воспроизведения
+Name[uk]=Додати до списку відтворення
 Exec=pulse --append %U

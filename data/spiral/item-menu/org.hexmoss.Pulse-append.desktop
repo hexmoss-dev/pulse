@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Add to Audio Player Queue
-Name[ru]=Добавить в очередь Аудиопроигрывателя
-Name[uk]=Додати до черги Аудіопрогравача
-Comment=Append the selected audio to the playback queue
-Comment[ru]=Добавить выбранное аудио в конец очереди воспроизведения
-Comment[uk]=Додати вибране аудіо в кінець черги відтворення
+Name=Add to Audio Player Playlist
+Name[ru]=Добавить в список воспроизведения Аудиопроигрывателя
+Name[uk]=Додати до списку відтворення Аудіопрогравача
+Comment=Append the selected audio to the playlist
+Comment[ru]=Добавить выбранное аудио в конец списка воспроизведения
+Comment[uk]=Додати вибране аудіо в кінець списку відтворення
 Exec=pulse --append %U
 TryExec=pulse
 Icon=org.hexmoss.Pulse

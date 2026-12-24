@@ -367,8 +367,7 @@ impl Pulse {
                 return false;
             }
             MprisCommand::Quit => {
-                self.persist_state_sync();
-                self.sender.close();
+                self.quit();
                 return false;
             }
         }

@@ -1,12 +1,10 @@
 mod core;
+mod input;
+mod windows;
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fs, path::Path, time::Duration};
 
-use meridian_toolkit::{CheckState, WindowGeometry, WindowState, testing::AppDriver};
+use meridian_toolkit::{CheckState, Placed, WindowGeometry, WindowState, testing::AppDriver};
 
 use crate::{
     Message, Pulse, metadata::tests::test_wav_bytes, queue::RepeatMode, spectrum::FFT_SIZE,
@@ -22,6 +20,75 @@ fn write_wav(dir: &Path, name: &str, secs: usize) -> std::path::PathBuf {
     let path = dir.join(name);
     fs::write(&path, test_wav_bytes(8_000, 8_000 * secs)).unwrap();
     path
+}
+
+fn new_driver_sized(dir: &Path, width: f32, height: f32) -> AppDriver<Pulse> {
+    let state_file = dir.join("state.json");
+    let cache_dir = dir.join("cache");
+    AppDriver::with_size(width, height, move |sender| {
+        Pulse::new_for_test(sender, state_file, cache_dir)
+    })
+}
+
+fn queued_ids(driver: &AppDriver<Pulse>) -> Vec<u64> {
+    driver.with(|p| p.queue.items().iter().map(|item| item.id).collect())
+}
+
+/// Opens `count` one-second tracks in a 480 px wide window and shows the
+/// docked playlist.
+fn docked_playlist(dir: &Path, count: usize) -> (AppDriver<Pulse>, Vec<u64>) {
+    let tracks: Vec<_> = (1..=count)
+        .map(|i| write_wav(dir, &format!("{i:02}-track.wav"), 1))
+        .collect();
+    let mut driver = new_driver_sized(dir, 480.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: tracks,
+        replace: true,
+    });
+    driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == count));
+    driver.shortcut("F8");
+    driver.settle();
+    let ids = queued_ids(&driver);
+    (driver, ids)
+}
+
+/// Where the docked playlist's rows are, from where its card was laid out.
+struct PlaylistRows {
+    card: Placed,
+    count: usize,
+}
+
+impl PlaylistRows {
+    fn of(driver: &AppDriver<Pulse>) -> Self {
+        Self {
+            card: driver.with(|p| p.test_places["playlist"]),
+            count: driver.with(|p| p.queue.len()),
+        }
+    }
+
+    fn height(&self) -> f32 {
+        let lines = self.count.saturating_sub(1) as f32;
+        (self.card.height - lines) / self.count.max(1) as f32
+    }
+
+    fn y(&self, index: usize) -> f32 {
+        self.card.y + index as f32 * (self.height() + 1.0) + self.height() / 2.0
+    }
+
+    fn below_last(&self) -> f32 {
+        self.card.y + self.card.height + 12.0
+    }
+
+    fn middle_x(&self) -> f32 {
+        self.card.x + self.card.width / 2.0
+    }
+
+    /// The drag handle sits after the row's padding, and after the row's
+    /// check (20 px and 8 px of spacing) while choosing rows.
+    fn handle_x(&self, choosing: bool) -> f32 {
+        let check = if choosing { 28.0 } else { 0.0 };
+        self.card.x + 20.0 + check
+    }
 }
 
 #[test]
@@ -75,10 +142,10 @@ fn adding_tracks_updates_now_playing_and_transport_controls() {
     driver.press("Repeat Off");
     assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::Queue);
     assert_eq!(
-        driver.check_state("Repeat Queue"),
+        driver.check_state("Repeat Playlist"),
         Some(CheckState::Checked)
     );
-    driver.press("Repeat Queue");
+    driver.press("Repeat Playlist");
     assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::One);
     assert_eq!(driver.check_state("Repeat One"), Some(CheckState::Checked));
     driver.press("Repeat One");
@@ -103,21 +170,22 @@ fn queue_panel_supports_reordering_removing_and_clearing() {
     driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
 
     assert!(!driver.with(|p| p.playlist_visible));
+    assert!(!driver.shows("Track Actions"));
     driver.shortcut("F8");
     assert!(driver.with(|p| p.playlist_visible));
-    assert!(driver.shows("Up Next"), "{:?}", driver.texts());
+    assert!(driver.shows("Playlist"), "{:?}", driver.texts());
+    assert!(driver.shows("2 tracks"), "{:?}", driver.texts());
 
-    let ids: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
+    let ids = queued_ids(&driver);
     driver.press_nth("Track Actions", 1);
     driver.press("Move Up");
-    let moved: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
-    assert_eq!(moved, [ids[1], ids[0]]);
+    assert_eq!(queued_ids(&driver), [ids[1], ids[0]]);
 
     driver.press_nth("Track Actions", 0);
-    driver.press("Remove from Queue");
+    driver.press("Remove from Playlist");
     assert_eq!(driver.with(|p| p.queue.len()), 1);
 
-    driver.press("Clear Queue");
+    driver.press("Clear Playlist");
     assert!(driver.with(|p| p.queue.is_empty()));
     assert!(driver.shows("No Audio Queued"));
 }
@@ -243,7 +311,7 @@ fn clear_empty_queue_is_noop_and_volume_scrub_persists_only_on_release() {
     let mut driver = new_driver(dir.path());
 
     driver.send(Message::ClearQueue);
-    assert!(!driver.shows("Queue cleared"));
+    assert!(!driver.shows("Playlist cleared"));
 
     driver.send(Message::ScrubVolume(0.4, true));
     assert!((driver.with(|p| p.volume) - 0.4).abs() < 1e-4);
@@ -260,7 +328,7 @@ fn clear_empty_queue_is_noop_and_volume_scrub_persists_only_on_release() {
 }
 
 #[test]
-fn drop_hover_responsive_layout_and_mpris_position_update_cleanly() {
+fn drop_hover_and_mpris_position_update_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "sample.wav", 5);
     let driver = new_driver(dir.path());
@@ -286,34 +354,6 @@ fn drop_hover_responsive_layout_and_mpris_position_update_cleanly() {
         Message::DropFiles(vec![track.clone()])
     ));
     assert_eq!(app.drop_state, crate::DropState::Idle);
-
-    // Responsive layout rebuilds only on page-size tier transitions.
-    assert!(meridian_toolkit::App::update_changed(
-        &mut app,
-        Message::StageSized(380.0, 400.0)
-    ));
-    let layout = app.layout.expect("stage layout set");
-    assert!(layout.compact_width);
-    assert_eq!(layout.height_tier, crate::HeightTier::Compact);
-    assert!(!meridian_toolkit::App::update_changed(
-        &mut app,
-        Message::StageSized(390.0, 420.0)
-    ));
-    assert!(meridian_toolkit::App::update_changed(
-        &mut app,
-        Message::StageSized(360.0, 280.0)
-    ));
-    assert_eq!(
-        app.layout.expect("stage layout set").height_tier,
-        crate::HeightTier::UltraCompact
-    );
-    assert!(meridian_toolkit::App::update_changed(
-        &mut app,
-        Message::StageSized(900.0, 560.0)
-    ));
-    let wide = app.layout.expect("stage layout set");
-    assert!(!wide.compact_width);
-    assert_eq!(wide.height_tier, crate::HeightTier::Regular);
 
     // Seeking updates live MPRIS position without waiting for a metadata change.
     app.apply(Message::CollectedPaths {
@@ -422,244 +462,6 @@ fn cancel_scrub_and_stale_open_batches_are_ignored() {
         replace: true,
     }));
     assert_eq!(app.queue.len(), 1);
-}
-
-fn new_driver_sized(dir: &Path, width: f32, height: f32) -> AppDriver<Pulse> {
-    let state_file = dir.join("state.json");
-    let cache_dir = dir.join("cache");
-    AppDriver::with_size(width, height, move |sender| {
-        Pulse::new_for_test(sender, state_file, cache_dir)
-    })
-}
-
-#[test]
-fn stage_width_stays_stable_across_short_and_long_song_titles() {
-    let dir = tempfile::tempdir().unwrap();
-    let short = write_wav(dir.path(), "Hi.wav", 2);
-    let long = write_wav(
-        dir.path(),
-        "Symphony No 9 in D Minor Op 125 Movement IV Presto Allegro Assai Remastered.wav",
-        2,
-    );
-
-    let mut driver = new_driver_sized(dir.path(), 900.0, 620.0);
-    driver.send(Message::OpenPaths {
-        paths: vec![short, long],
-        replace: true,
-    });
-    driver.run_until("tracks queued and placed", |d| {
-        d.with(|p| p.queue.len() == 2 && p.test_places.contains_key("waveform"))
-    });
-    let short_width = driver.with(|p| p.test_places["waveform"].width);
-
-    driver.press("Next Track");
-    driver.settle();
-    let long_width = driver.with(|p| p.test_places["waveform"].width);
-
-    assert!(
-        (short_width - long_width).abs() <= 1.0,
-        "waveform width changed with song title: short={short_width}, long={long_width}"
-    );
-    assert!(
-        (short_width - 480.0).abs() <= 1.0,
-        "waveform should fill STAGE_MAX_WIDTH=480 on 900px window, got {short_width}"
-    );
-}
-
-#[test]
-fn minimum_window_and_mid_height_keep_all_controls_visible() {
-    let dir = tempfile::tempdir().unwrap();
-    let track = write_wav(dir.path(), "01-compact.wav", 2);
-
-    let mut driver = new_driver_sized(dir.path(), 360.0, 420.0);
-    driver.send(Message::OpenPaths {
-        paths: vec![track],
-        replace: true,
-    });
-    driver.run_until("track placed at min size", |d| {
-        d.with(|p| {
-            p.queue.len() == 1
-                && p.test_places.contains_key("transport")
-                && p.test_places.contains_key("volume")
-        })
-    });
-
-    for (w, h) in [
-        (360.0_f32, 420.0_f32),
-        (360.0, 520.0),
-        (360.0, 340.0),
-        (900.0, 620.0),
-    ] {
-        driver.resize(w, h);
-        driver.settle();
-        let transport = driver.with(|p| p.test_places["transport"]);
-        let volume = driver.with(|p| p.test_places["volume"]);
-        assert!(
-            transport.y >= 44.0 && transport.y + transport.height <= h,
-            "transport out of bounds at {w}x{h}: {transport:?}"
-        );
-        assert!(
-            volume.y >= 44.0 && volume.y + volume.height <= h,
-            "volume out of bounds at {w}x{h}: {volume:?}"
-        );
-    }
-
-    // Opening docked Queue on a 700px window shrinks inner page width below COMPACT_PAGE_WIDTH_MAX.
-    driver.resize(700.0, 620.0);
-    driver.shortcut("F8");
-    driver.settle();
-    assert!(
-        driver.with(|p| p.layout.is_some_and(|l| l.compact_width)),
-        "docked queue on 700px window should activate compact page width"
-    );
-}
-
-#[test]
-fn shrinking_from_regular_window_to_compact_keeps_all_controls_visible() {
-    let dir = tempfile::tempdir().unwrap();
-    let track = write_wav(dir.path(), "01-shrink.wav", 2);
-
-    let mut driver = new_driver_sized(dir.path(), 900.0, 620.0);
-    driver.send(Message::OpenPaths {
-        paths: vec![track],
-        replace: true,
-    });
-    driver.run_until("track placed at regular size", |d| {
-        d.with(|p| {
-            p.queue.len() == 1
-                && p.test_places.contains_key("transport")
-                && p.test_places.contains_key("volume")
-        })
-    });
-    driver.settle();
-    assert_eq!(
-        driver.with(|p| p.layout.map(|l| l.height_tier)),
-        Some(crate::HeightTier::Regular),
-        "900x620 should start in Regular tier"
-    );
-
-    for (w, h, expected_tier) in [
-        (360.0_f32, 420.0_f32, crate::HeightTier::Compact),
-        (360.0, 520.0, crate::HeightTier::Compact),
-        (360.0, 340.0, crate::HeightTier::UltraCompact),
-        (900.0, 620.0, crate::HeightTier::Regular),
-    ] {
-        driver.resize(w, h);
-        driver.settle();
-        let tier = driver.with(|p| p.layout.map(|l| l.height_tier));
-        assert_eq!(
-            tier,
-            Some(expected_tier),
-            "expected {expected_tier:?} after resizing to {w}x{h}, got {tier:?}"
-        );
-        let transport = driver.with(|p| p.test_places["transport"]);
-        let volume = driver.with(|p| p.test_places["volume"]);
-        assert!(
-            transport.y >= 44.0 && transport.y + transport.height <= h,
-            "transport clipped at {w}x{h}: {transport:?}"
-        );
-        assert!(
-            volume.y >= 44.0 && volume.y + volume.height <= h,
-            "volume clipped at {w}x{h}: {volume:?}"
-        );
-    }
-}
-
-#[test]
-fn window_height_overrides_inflated_stage_size_and_clamps_width_with_queue_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let driver = new_driver(dir.path());
-    let mut app = Pulse::new_for_test(
-        driver.sender(),
-        dir.path().join("state-shrink.json"),
-        dir.path().join("cache-shrink"),
-    );
-
-    // When shrinking from Regular under touch density, the inner page child's
-    // minimum height stays above the tier threshold, so StageSized reports an
-    // inflated height. HeightTier must follow the window height from
-    // WindowChanged and Context without latching in Regular.
-    app.apply(Message::WindowChanged(WindowGeometry::new(900.0, 620.0)));
-    app.apply(Message::StageSized(900.0, 570.0));
-    assert_eq!(
-        app.layout.map(|l| l.height_tier),
-        Some(crate::HeightTier::Regular)
-    );
-    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(360.0, 420.0))));
-    assert_eq!(
-        app.layout.map(|l| l.height_tier),
-        Some(crate::HeightTier::Compact)
-    );
-    app.apply(Message::StageSized(360.0, 520.0));
-    assert_eq!(
-        app.layout.map(|l| l.height_tier),
-        Some(crate::HeightTier::Compact)
-    );
-    assert!(app.layout.is_some_and(|l| l.compact_width));
-
-    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(360.0, 340.0))));
-    assert_eq!(
-        app.layout.map(|l| l.height_tier),
-        Some(crate::HeightTier::UltraCompact)
-    );
-    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(900.0, 620.0))));
-    assert_eq!(
-        app.layout.map(|l| l.height_tier),
-        Some(crate::HeightTier::Regular)
-    );
-
-    // Shrinking a wide window while the queue is open must clamp stage_width
-    // immediately so compact_width updates without waiting for StageSized.
-    app.playlist_visible = true;
-    app.apply(Message::StageSized(580.0, 570.0));
-    assert!(app.layout.is_some_and(|l| !l.compact_width));
-    assert!(app.apply(Message::WindowChanged(WindowGeometry::new(380.0, 620.0))));
-    assert!(app.layout.is_some_and(|l| l.compact_width));
-}
-
-#[test]
-fn queue_panel_shows_empty_state_pins_footer_and_reorders_by_keyboard() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut driver = new_driver_sized(dir.path(), 900.0, 500.0);
-
-    // Empty queue panel opens via F8, omits a redundant toolbar toggle,
-    // and exposes Hide Queue / Show Queue in the window menu.
-    assert!(!driver.with(|p| p.playlist_visible));
-    driver.shortcut("F8");
-    assert!(driver.shows("Tracks you open or add appear here."));
-    driver.press("Window Menu");
-    assert!(driver.shows("Hide Queue"), "{:?}", driver.texts());
-    driver.press("Hide Queue");
-    assert!(!driver.with(|p| p.playlist_visible));
-    driver.press("Window Menu");
-    assert!(driver.shows("Show Queue"), "{:?}", driver.texts());
-    driver.press("Show Queue");
-    assert!(driver.with(|p| p.playlist_visible));
-
-    // Many tracks still keep the Add Files/Folder footer pinned inside the window.
-    let paths: Vec<PathBuf> = (1..=30)
-        .map(|i| write_wav(dir.path(), &format!("{i:02}-track.wav"), 1))
-        .collect();
-    driver.send(Message::OpenPaths {
-        paths,
-        replace: true,
-    });
-    driver.run_until("30 tracks queued", |d| d.with(|p| p.queue.len() == 30));
-    driver.settle();
-    let footer = driver.with(|p| p.test_places["queue-footer"]);
-    assert!(
-        footer.y + footer.height <= 500.0,
-        "queue footer scrolled off bottom: {footer:?}"
-    );
-
-    // Focusing a queue row and pressing Alt+Up moves it up.
-    let first_two: Vec<u64> =
-        driver.with(|p| p.queue.items().iter().take(2).map(|item| item.id).collect());
-    driver.focus("02-track");
-    driver.shortcut("<Alt>Up");
-    let reordered: Vec<u64> =
-        driver.with(|p| p.queue.items().iter().take(2).map(|item| item.id).collect());
-    assert_eq!(reordered, [first_two[1], first_two[0]]);
 }
 
 #[test]
