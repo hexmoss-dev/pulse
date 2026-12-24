@@ -1,0 +1,510 @@
+use std::{fs, path::Path};
+
+use meridian_toolkit::{settings::Settings, testing::AppDriver};
+
+use super::{new_driver, write_wav};
+use crate::{
+    Message, Pulse,
+    config::{self, Config, OpenMode},
+    engine::EngineEvent,
+    global_shortcuts::{
+        BoundShortcut, GlobalShortcutsEvent, GlobalShortcutsStatus, ShortcutAction,
+    },
+    mpris::{MprisCommand, PlaybackStatus},
+    queue::RepeatMode,
+};
+
+fn new_driver_with_settings(dir: &Path, settings: Settings) -> AppDriver<Pulse> {
+    let state_file = dir.join("state.json");
+    let cache_dir = dir.join("cache");
+    AppDriver::new(move |sender| {
+        Pulse::new_for_test_with_settings(sender, settings, state_file, cache_dir)
+    })
+}
+
+#[test]
+fn open_mode_controls_bare_external_drops_and_mpris_while_cli_flags_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01-a.wav", 1);
+    let b = write_wav(dir.path(), "02-b.wav", 1);
+    let folder = dir.path().join("album");
+    fs::create_dir_all(&folder).unwrap();
+    let c = write_wav(&folder, "03-c.wav", 1);
+    let d = write_wav(dir.path(), "04-d.wav", 1);
+
+    let mut driver = new_driver(dir.path());
+    assert_eq!(driver.with(|p| p.config.open_mode), OpenMode::Replace);
+
+    // Default open_mode = replace: bare external open replaces queue.
+    driver.send(Message::OpenExternal {
+        paths: vec![a.clone()],
+        mode: None,
+    });
+    driver.run_until("a queued", |d| d.with(|p| p.queue.len() == 1));
+    driver.send(Message::OpenExternal {
+        paths: vec![b.clone()],
+        mode: None,
+    });
+    driver.run_until("b replaced a", |d| {
+        d.with(|p| p.queue.len() == 1 && p.queue.items()[0].path == b)
+    });
+
+    // Explicit --append overrides open_mode = replace.
+    driver.send(Message::OpenExternal {
+        paths: vec![a.clone()],
+        mode: Some(OpenMode::Append),
+    });
+    driver.run_until("a appended", |d| d.with(|p| p.queue.len() == 2));
+
+    // Switch open_mode to append: bare external open (folder), DropFiles, and OpenUri append.
+    driver.send(Message::SetOpenMode(OpenMode::Append));
+    driver.send(Message::OpenExternal {
+        paths: vec![folder.clone()],
+        mode: None,
+    });
+    driver.run_until("folder appended", |d| d.with(|p| p.queue.len() == 3));
+    assert_eq!(driver.with(|p| p.queue.items()[2].path.clone()), c);
+
+    driver.send(Message::DropFiles(vec![d.clone()]));
+    driver.run_until("dropped file appended", |d| d.with(|p| p.queue.len() == 4));
+
+    let uri = meridian_desktop::exec::uri_of_path(&a);
+    driver.send(Message::Mpris(MprisCommand::OpenUri(uri)));
+    driver.run_until("mpris open_uri appended", |d| {
+        d.with(|p| p.queue.len() == 5)
+    });
+
+    // Explicit --replace overrides open_mode = append.
+    driver.send(Message::OpenExternal {
+        paths: vec![d.clone()],
+        mode: Some(OpenMode::Replace),
+    });
+    driver.run_until("replace override", |drv| {
+        drv.with(|p| p.queue.len() == 1 && p.queue.items()[0].path == d)
+    });
+
+    // Dropping with open_mode = replace replaces the queue.
+    driver.send(Message::SetOpenMode(OpenMode::Replace));
+    driver.send(Message::DropFiles(vec![folder]));
+    driver.run_until("drop replaced with folder", |d| {
+        d.with(|p| p.queue.len() == 1 && p.queue.items()[0].path == c)
+    });
+}
+
+#[test]
+fn keep_in_background_updates_sender_and_controls_mpris_open_uri_raise() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "bg.wav", 1);
+    let uri = meridian_desktop::exec::uri_of_path(&track);
+    let settings = Settings::in_folder(&dir.path().join("settings"));
+
+    let mut driver = new_driver_with_settings(dir.path(), settings.clone());
+    assert_eq!(driver.keep_in_background(), Some(false));
+    assert_eq!(driver.raised_count(), 0);
+
+    // Foreground mode: MPRIS OpenUri raises the window.
+    driver.send(Message::Mpris(MprisCommand::OpenUri(uri.clone())));
+    driver.run_until("track queued", |d| d.with(|p| p.queue.len() == 1));
+    assert_eq!(driver.raised_count(), 1);
+
+    // Enabling keep_in_background updates Sender immediately and suppresses OpenUri raise.
+    driver.send(Message::SetKeepInBackground(true));
+    assert_eq!(driver.keep_in_background(), Some(true));
+    driver.send(Message::Mpris(MprisCommand::OpenUri(uri)));
+    driver.settle();
+    assert_eq!(driver.raised_count(), 1);
+
+    // External config.toml edit watched via subscription propagates back to Sender.
+    config::save(
+        &settings,
+        Config {
+            open_mode: OpenMode::Append,
+            keep_in_background: false,
+        },
+    );
+    driver.run_until("config file watch updates Pulse", |d| {
+        d.with(|p| !p.config.keep_in_background && p.config.open_mode == OpenMode::Append)
+    });
+    assert_eq!(driver.keep_in_background(), Some(false));
+}
+
+#[test]
+fn stop_after_current_stops_without_advancing_and_resets_on_stop_or_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01.wav", 1);
+    let b = write_wav(dir.path(), "02.wav", 1);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a.clone(), b.clone()],
+        replace: true,
+    });
+    driver.run_until("tracks queued", |d| {
+        d.with(|p| p.queue.len() == 2 && p.is_playing())
+    });
+
+    // Even with RepeatMode::Queue active, armed stop_after_current stops on TrackEnded and disarms.
+    driver.send(Message::CycleRepeat);
+    assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::Queue);
+    driver.send(Message::ToggleStopAfterCurrent);
+    assert!(driver.with(|p| p.stop_after_current));
+
+    // Pause and resume leave stop_after_current armed.
+    driver.send(Message::Pause);
+    assert!(driver.with(|p| p.stop_after_current));
+    driver.send(Message::Play);
+    assert!(driver.with(|p| p.stop_after_current));
+
+    let generation = driver.with(|p| p.engine.generation());
+    driver.send(Message::Engine(EngineEvent::TrackEnded { generation }));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert!(!driver.with(|p| p.stop_after_current));
+
+    // Manual Stop resets stop_after_current.
+    driver.send(Message::Play);
+    driver.send(Message::ToggleStopAfterCurrent);
+    assert!(driver.with(|p| p.stop_after_current));
+    driver.send(Message::Stop);
+    assert!(!driver.with(|p| p.stop_after_current));
+
+    // ClearQueue resets stop_after_current.
+    driver.send(Message::Play);
+    driver.send(Message::ToggleStopAfterCurrent);
+    assert!(driver.with(|p| p.stop_after_current));
+    driver.send(Message::ClearQueue);
+    assert!(!driver.with(|p| p.stop_after_current));
+
+    // RepeatMode::One is also stopped cleanly when stop_after_current is armed.
+    driver.send(Message::OpenPaths {
+        paths: vec![a, b],
+        replace: true,
+    });
+    driver.run_until("requeued", |d| d.with(|p| p.queue.len() == 2));
+    driver.send(Message::CycleRepeat);
+    assert_eq!(driver.with(|p| p.queue.repeat()), RepeatMode::One);
+    driver.send(Message::ToggleStopAfterCurrent);
+    let generation = driver.with(|p| p.engine.generation());
+    driver.send(Message::Engine(EngineEvent::TrackEnded { generation }));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert!(!driver.with(|p| p.stop_after_current));
+}
+
+#[test]
+fn undo_preserves_playing_audio_when_present_and_stops_when_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "a.wav", 2);
+    let b = write_wav(dir.path(), "b.wav", 2);
+    let c = write_wav(dir.path(), "c.wav", 2);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a.clone(), b.clone()],
+        replace: true,
+    });
+    driver.run_until("initial queue ready", |d| {
+        d.with(|p| p.queue.len() == 2 && p.is_playing())
+    });
+    assert!(!driver.with(Pulse::can_undo));
+
+    // Replace with [b, c] -> playing b (which IS in the prior [a, b] queue).
+    driver.send(Message::OpenPaths {
+        paths: vec![b.clone(), c.clone()],
+        replace: true,
+    });
+    driver.run_until("replaced with b and c", |d| {
+        d.with(|p| p.queue.items().first().map(|i| &i.path) == Some(&b))
+    });
+    assert!(driver.with(Pulse::can_undo));
+    let gen_before_undo = driver.with(|p| p.engine.generation());
+
+    // Ctrl+Z restores [a, b], maps current to b (index 1), and keeps audio playing without reload.
+    driver.shortcut("<Control>z");
+    assert_eq!(driver.with(|p| p.queue.len()), 2);
+    assert_eq!(driver.with(|p| p.queue.items()[0].path.clone()), a);
+    assert_eq!(driver.with(|p| p.queue.items()[1].path.clone()), b);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert!(driver.with(Pulse::is_playing));
+    assert_eq!(
+        driver.with(|p| p.engine.generation()),
+        gen_before_undo,
+        "engine must not cut or restart when the playing track exists in restored queue"
+    );
+
+    // Replace with [c] (NOT in [a, b]) -> undo stops playback deterministically and restores marker.
+    driver.send(Message::OpenPaths {
+        paths: vec![c.clone()],
+        replace: true,
+    });
+    driver.run_until("replaced with c", |d| {
+        d.with(|p| p.queue.len() == 1 && p.queue.items()[0].path == c && p.is_playing())
+    });
+    driver.send(Message::Undo);
+    assert_eq!(driver.with(|p| p.queue.len()), 2);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+
+    // ClearQueue -> undo restores queue in Stopped state and is never persisted across restart.
+    driver.send(Message::ClearQueue);
+    assert!(driver.with(|p| p.queue.is_empty()));
+    assert!(driver.with(Pulse::can_undo));
+    driver.send(Message::Undo);
+    assert_eq!(driver.with(|p| p.queue.len()), 2);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+
+    // Fresh restart has empty in-memory undo stack.
+    let restarted = new_driver(dir.path());
+    assert!(!restarted.with(Pulse::can_undo));
+}
+
+fn active_queue_row_rect(driver: &AppDriver<Pulse>) -> (f32, f32, f32, f32) {
+    driver
+        .drawn_backgrounds()
+        .into_iter()
+        .find(|bg| {
+            bg.rect.x > 500.0
+                && bg.rect.width > 120.0
+                && bg.rect.height > 20.0
+                && bg.rect.height < 90.0
+        })
+        .map(|bg| (bg.rect.x, bg.rect.y, bg.rect.width, bg.rect.height))
+        .expect("active queue row background rectangle")
+}
+
+fn setup_four_track_queue_panel(
+    dir: &Path,
+) -> (
+    AppDriver<Pulse>,
+    Vec<std::path::PathBuf>,
+    Vec<u64>,
+    f32,
+    f32,
+    f32,
+) {
+    let tracks: Vec<_> = (1..=4)
+        .map(|i| write_wav(dir, &format!("{i:02}.wav"), 1))
+        .collect();
+    let mut driver = super::new_driver_sized(dir, 900.0, 620.0);
+    driver.send(Message::OpenPaths {
+        paths: tracks.clone(),
+        replace: true,
+    });
+    driver.run_until("4 tracks queued", |d| d.with(|p| p.queue.len() == 4));
+    driver.shortcut("F8");
+    driver.settle();
+
+    let ids: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
+    let (r0_x, r0_y, _, r0_h) = active_queue_row_rect(&driver);
+    driver.send(Message::SelectTrack(ids[3]));
+    let (_, r3_y, _, r3_h) = active_queue_row_rect(&driver);
+    driver.send(Message::SelectTrack(ids[0]));
+    assert!(
+        r3_y > r0_y + r0_h * 2.0,
+        "row 3 ({r3_y}) must lie below row 0 ({r0_y}, h={r0_h})"
+    );
+    (
+        driver,
+        tracks,
+        ids,
+        r0_x + 8.0,
+        r0_y + r0_h * 0.5,
+        r3_y + r3_h + 12.0,
+    )
+}
+
+#[test]
+fn single_and_multi_item_dnd_reorder_preserve_shuffle_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _tracks, ids, handle_x, row0_y, below_row3_y) =
+        setup_four_track_queue_panel(dir.path());
+
+    // Single-item drag with shuffle OFF moves row 0 to the end.
+    driver.pointer_move(handle_x, row0_y);
+    driver.pointer_down(handle_x, row0_y);
+    driver.pointer_move(handle_x, row0_y + 12.0);
+    assert_eq!(driver.with(|p| p.reorder.dragging().copied()), Some(ids[0]));
+    driver.pointer_move(handle_x, below_row3_y);
+    driver.pointer_up();
+    assert_eq!(
+        driver.with(|p| p.queue.items().iter().map(|i| i.id).collect::<Vec<_>>()),
+        [ids[1], ids[2], ids[3], ids[0]]
+    );
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|i| i.id)),
+        Some(ids[0])
+    );
+
+    // Enable shuffle, multi-select non-contiguous [ids[1], ids[3]], and drag down.
+    driver.send(Message::ToggleShuffle);
+    let shuffle_ids_before: Vec<u64> = driver.with(|p| {
+        let items = p.queue.items();
+        p.queue
+            .shuffle_order()
+            .iter()
+            .map(|&idx| items[idx].id)
+            .collect()
+    });
+    driver.send(Message::ToggleTrackSelected(ids[1]));
+    driver.send(Message::ToggleTrackSelected(ids[3]));
+    assert_eq!(driver.with(|p| p.selected_ids.clone()), [ids[1], ids[3]]);
+
+    driver.pointer_move(handle_x, row0_y);
+    driver.pointer_down(handle_x, row0_y);
+    driver.pointer_move(handle_x, row0_y + 12.0);
+    assert_eq!(
+        driver.with(|p| p.reorder.dragging_items().to_vec()),
+        [ids[1], ids[3]]
+    );
+    driver.pointer_move(handle_x, below_row3_y);
+    driver.pointer_up();
+
+    // Block [ids[1], ids[3]] landed contiguously at the end -> [ids[2], ids[0], ids[1], ids[3]].
+    let order_after: Vec<u64> =
+        driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
+    assert_eq!(order_after, [ids[2], ids[0], ids[1], ids[3]]);
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|i| i.id)),
+        Some(ids[0])
+    );
+    let shuffle_ids_after: Vec<u64> = driver.with(|p| {
+        let items = p.queue.items();
+        p.queue
+            .shuffle_order()
+            .iter()
+            .map(|&idx| items[idx].id)
+            .collect()
+    });
+    assert_eq!(shuffle_ids_after, shuffle_ids_before);
+}
+
+#[test]
+fn active_drag_cancels_on_clear_or_replace_and_multi_select_edits_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, tracks, ids, handle_x, row0_y, _below_row3_y) =
+        setup_four_track_queue_panel(dir.path());
+
+    // Shift multi-selected [ids[1], ids[2]] up by 1.
+    driver.send(Message::SetSelection(vec![ids[1], ids[2]]));
+    driver.send(Message::MoveSelectedTracks(-1));
+    let shifted: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
+    assert_eq!(shifted, [ids[1], ids[2], ids[0], ids[3]]);
+
+    // Starting a drag then clearing cancels the active drag cleanly.
+    driver.pointer_move(handle_x, row0_y);
+    driver.pointer_down(handle_x, row0_y);
+    driver.pointer_move(handle_x, row0_y + 12.0);
+    assert!(driver.with(|p| p.reorder.dragging().is_some()));
+    driver.send(Message::ClearQueue);
+    assert!(driver.with(|p| p.reorder.dragging().is_none()));
+    assert!(driver.with(|p| p.selected_ids.is_empty()));
+    driver.pointer_up();
+
+    // Undo, start a drag, then replace queue -> cancels active drag cleanly.
+    driver.send(Message::Undo);
+    driver.settle();
+    driver.pointer_move(handle_x, row0_y);
+    driver.pointer_down(handle_x, row0_y);
+    driver.pointer_move(handle_x, row0_y + 12.0);
+    assert!(driver.with(|p| p.reorder.dragging().is_some()));
+    driver.send(Message::OpenPaths {
+        paths: vec![tracks[0].clone()],
+        replace: true,
+    });
+    driver.run_until("replaced cancels drag", |d| {
+        d.with(|p| p.queue.len() == 1 && p.reorder.dragging().is_none())
+    });
+    driver.pointer_up();
+
+    // Undo back to 4 tracks and verify SelectTrackRange + RemoveSelectedTracks.
+    driver.send(Message::Undo);
+    driver.send(Message::SelectTrackRange(ids[1]));
+    driver.send(Message::RemoveSelectedTracks);
+    assert!(driver.with(|p| p.queue.len() < 4));
+}
+
+#[test]
+fn global_shortcuts_events_update_state_and_drive_playback() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "1.wav", 1);
+    let b = write_wav(dir.path(), "2.wav", 1);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a, b],
+        replace: true,
+    });
+    driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
+
+    // Version 2 enables ConfigureShortcuts.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
+        portal_version: 2,
+        shortcuts: vec![BoundShortcut {
+            action: ShortcutAction::Play,
+            description: "Play".to_owned(),
+            trigger_description: String::new(),
+        }],
+    }));
+    assert_eq!(
+        driver.with(|p| p.global_shortcuts_state.status),
+        GlobalShortcutsStatus::Ready
+    );
+    assert!(driver.with(Pulse::can_configure_global_shortcuts));
+
+    // Activated signals drive playback and stop-after-current.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Pause,
+    )));
+    assert!(!driver.with(Pulse::is_playing));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert!(driver.with(Pulse::is_playing));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Previous,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::StopAfterCurrent,
+    )));
+    assert!(driver.with(|p| p.stop_after_current));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Stop,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert!(!driver.with(|p| p.stop_after_current));
+
+    // Version 1 keeps status Ready while disabling ConfigureShortcuts.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
+        portal_version: 1,
+        shortcuts: Vec::new(),
+    }));
+    assert!(!driver.with(Pulse::can_configure_global_shortcuts));
+
+    // Unavailable reports Unavailable cleanly.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Unavailable));
+    assert_eq!(
+        driver.with(|p| p.global_shortcuts_state.status),
+        GlobalShortcutsStatus::Unavailable
+    );
+    assert!(!driver.with(Pulse::can_configure_global_shortcuts));
+}
+
+#[test]
+fn playlist_ui_state_persists_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut driver = new_driver(dir.path());
+        driver.send(Message::SetPlaylistVisible(true));
+        driver.send(Message::SetPlaylistDetached(true));
+        driver.send(Message::SetExpandedHeight(580));
+    }
+
+    let restored = new_driver(dir.path());
+    assert!(restored.with(|p| p.playlist_visible));
+    assert!(restored.with(|p| p.playlist_detached));
+    assert_eq!(restored.with(|p| p.expanded_height), Some(580));
+}

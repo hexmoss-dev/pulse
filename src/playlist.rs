@@ -1,0 +1,294 @@
+//! Queue editing, multi-item selection, drag-and-drop reordering, and in-memory undo.
+
+use std::{collections::HashSet, path::PathBuf, time::Duration};
+
+use meridian_toolkit::prelude::*;
+
+use crate::{Message, Pulse, mpris::PlaybackStatus, tr};
+
+/// Caps in-memory queue history after repeated replace or clear operations.
+const MAX_UNDO_HISTORY: usize = 32;
+
+impl Pulse {
+    pub(crate) fn add_collected(&mut self, paths: Vec<PathBuf>, replace: bool) {
+        if paths.is_empty() {
+            self.sender.toast(tr!("toast-no-audio-found"));
+            return;
+        }
+        let was_empty = self.queue.is_empty();
+        let added = if replace {
+            self.push_undo_snapshot();
+            self.reorder.cancel();
+            self.clear_selection_state();
+            self.cancel_meta_reads();
+            let added = self.queue.replace(paths, 0);
+            self.retain_cached_for_queue();
+            added
+        } else {
+            self.queue.append(paths)
+        };
+        let to_read: Vec<(u64, PathBuf)> = self
+            .queue
+            .items()
+            .iter()
+            .filter(|item| added.contains(&item.id))
+            .map(|item| (item.id, item.path.clone()))
+            .collect();
+        let priority_id = self.queue.current().map(|item| item.id);
+        self.spawn_meta_batch(to_read, priority_id);
+        if replace || was_empty {
+            self.load_current(Duration::ZERO, true);
+        } else {
+            self.sync_mpris();
+            self.persist_state();
+        }
+    }
+
+    pub(crate) fn remove_tracks(&mut self, ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        let prev_len = self.queue.len();
+        let was_playing = self.is_playing();
+        let current_changed = self.queue.remove_ids(ids);
+        if self.queue.len() == prev_len {
+            return false;
+        }
+        self.reorder.cancel();
+        self.prune_selection();
+        self.retain_cached_for_queue();
+        if current_changed {
+            self.load_current(Duration::ZERO, was_playing);
+        } else {
+            self.sync_mpris();
+            self.persist_state();
+        }
+        true
+    }
+
+    pub(crate) fn move_track_by(&mut self, id: u64, delta: isize) -> bool {
+        let Some(pos) = self.queue.items().iter().position(|item| item.id == id) else {
+            return false;
+        };
+        let Some(target) = pos.checked_add_signed(delta) else {
+            return false;
+        };
+        if !self.queue.move_item(pos, target) {
+            return false;
+        }
+        self.sync_mpris();
+        self.persist_state();
+        true
+    }
+
+    pub(crate) fn move_selected_tracks(&mut self, delta: isize) -> bool {
+        if !self.queue.shift_ids_by(&self.selected_ids, delta) {
+            return false;
+        }
+        self.sync_mpris();
+        self.persist_state();
+        true
+    }
+
+    pub(crate) fn apply_reorder(&mut self, event: &ReorderEvent<u64>) -> bool {
+        let ids: Vec<u64> = self.queue.items().iter().map(|item| item.id).collect();
+        if let Some(drop) = self
+            .reorder
+            .update_list_with_selection(event, &ids, &self.selected_ids)
+            && let ReorderTarget::Slot { index, .. } = drop.target
+            && self.queue.move_ids_to(&drop.items, index)
+        {
+            self.sync_mpris();
+            self.persist_state();
+        }
+        true
+    }
+
+    pub(crate) fn clear_queue(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        self.push_undo_snapshot();
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.reorder.cancel();
+        self.clear_selection_state();
+        self.cancel_meta_reads();
+        self.queue.clear();
+        self.retain_cached_for_queue();
+        self.stop_playback();
+        self.sender.toast_action(
+            tr!("toast-queue-cleared"),
+            tr!("action-undo"),
+            Message::Undo,
+        );
+        true
+    }
+
+    pub(crate) fn undo_queue(&mut self) -> bool {
+        let Some(snapshot) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        self.open_generation = self.open_generation.wrapping_add(1);
+        self.reorder.cancel();
+        self.clear_selection_state();
+        self.cancel_meta_reads();
+
+        let active_track = (self.status != PlaybackStatus::Stopped)
+            .then(|| {
+                self.queue
+                    .current()
+                    .map(|item| (item.id, item.path.clone()))
+            })
+            .flatten();
+        let active_match = active_track
+            .as_ref()
+            .map(|(id, path)| (*id, path.as_path()));
+        let preserved_active = self.queue.restore_undo(snapshot, active_match);
+        self.retain_cached_for_queue();
+
+        let missing_meta: Vec<(u64, PathBuf)> = self
+            .queue
+            .items()
+            .iter()
+            .filter(|item| !self.covers.contains_key(&item.path))
+            .map(|item| (item.id, item.path.clone()))
+            .collect();
+        let priority_id = self.queue.current().map(|item| item.id);
+        self.spawn_meta_batch(missing_meta, priority_id);
+
+        if preserved_active {
+            if let Some(track) = self.queue.current()
+                && !self.waveforms.contains_key(&track.path)
+            {
+                self.ensure_waveform(track.path.clone());
+            }
+            self.sync_mpris();
+            self.persist_state();
+        } else {
+            self.stop_playback();
+            if let Some(track) = self.queue.current() {
+                self.ensure_waveform(track.path.clone());
+            }
+        }
+        true
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(self.queue.capture_undo());
+    }
+
+    pub(crate) fn set_selection(&mut self, ids: Vec<u64>) -> bool {
+        let wanted: HashSet<u64> = ids.into_iter().collect();
+        let next: Vec<u64> = self
+            .queue
+            .items()
+            .iter()
+            .filter(|item| wanted.contains(&item.id))
+            .map(|item| item.id)
+            .collect();
+        let next_anchor = next.last().copied();
+        if self.selected_ids == next && self.selection_anchor == next_anchor {
+            return false;
+        }
+        self.selected_ids = next;
+        self.selection_anchor = next_anchor;
+        true
+    }
+
+    pub(crate) fn toggle_track_selected(&mut self, id: u64) -> bool {
+        if !self.queue.items().iter().any(|item| item.id == id) {
+            return false;
+        }
+        if let Some(pos) = self.selected_ids.iter().position(|&item| item == id) {
+            self.selected_ids.remove(pos);
+        } else {
+            self.selected_ids.push(id);
+            self.sort_selection_visual();
+        }
+        self.selection_anchor = Some(id);
+        true
+    }
+
+    pub(crate) fn select_track_range(&mut self, target_id: u64) -> bool {
+        let Some(target_idx) = self
+            .queue
+            .items()
+            .iter()
+            .position(|item| item.id == target_id)
+        else {
+            return false;
+        };
+        let anchor_id = self
+            .selection_anchor
+            .or_else(|| self.queue.current().map(|item| item.id));
+        let anchor_idx = anchor_id
+            .and_then(|aid| self.queue.items().iter().position(|item| item.id == aid))
+            .unwrap_or(target_idx);
+        let (start, end) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        self.selected_ids = self.queue.items()[start..=end]
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.queue.items()[anchor_idx].id);
+        }
+        true
+    }
+
+    pub(crate) fn select_all_tracks(&mut self) -> bool {
+        let all: Vec<u64> = self.queue.items().iter().map(|item| item.id).collect();
+        if self.selected_ids == all {
+            return false;
+        }
+        self.selection_anchor = self
+            .selection_anchor
+            .filter(|id| all.contains(id))
+            .or_else(|| all.first().copied());
+        self.selected_ids = all;
+        true
+    }
+
+    pub(crate) fn clear_selection(&mut self) -> bool {
+        if self.selected_ids.is_empty() && self.selection_anchor.is_none() {
+            return false;
+        }
+        self.clear_selection_state();
+        true
+    }
+
+    fn clear_selection_state(&mut self) {
+        self.selected_ids.clear();
+        self.selection_anchor = None;
+    }
+
+    fn prune_selection(&mut self) {
+        let valid: HashSet<u64> = self.queue.items().iter().map(|item| item.id).collect();
+        self.selected_ids.retain(|id| valid.contains(id));
+        if let Some(anchor) = self.selection_anchor
+            && !valid.contains(&anchor)
+        {
+            self.selection_anchor = self.selected_ids.last().copied();
+        }
+    }
+
+    fn sort_selection_visual(&mut self) {
+        let selected: HashSet<u64> = self.selected_ids.iter().copied().collect();
+        self.selected_ids = self
+            .queue
+            .items()
+            .iter()
+            .filter(|item| selected.contains(&item.id))
+            .map(|item| item.id)
+            .collect();
+    }
+}

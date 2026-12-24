@@ -1,0 +1,655 @@
+//! Playback lifecycle, stop-after-current transitions, background media tasks,
+//! and external control event dispatch.
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use meridian_toolkit::files;
+
+use crate::{
+    META_BATCH_SIZE, Message, Pulse, RESTART_THRESHOLD, SPECTRUM_TICK,
+    config::{self, Config, OpenMode},
+    engine::EngineEvent,
+    global_shortcuts::{
+        GlobalShortcutsEvent, GlobalShortcutsState, GlobalShortcutsStatus, ShortcutAction,
+    },
+    library,
+    metadata::{self, TrackMeta},
+    mpris::{MprisCommand, PlaybackStatus},
+    tr, ui, waveform,
+};
+
+impl Pulse {
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, replace: bool) {
+        if replace {
+            self.open_generation = self.open_generation.wrapping_add(1);
+        }
+        let generation = self.open_generation;
+        self.sender
+            .spawn_blocking(move || Message::CollectedPaths {
+                generation,
+                paths: library::collect_audio_paths(&paths),
+                replace,
+            })
+            .detach();
+    }
+
+    pub(crate) fn open_chooser(&mut self, folder: bool, replace: bool) {
+        let asked = if folder {
+            files::Asked::new(tr!("dialog-open-folder")).folder(true)
+        } else {
+            files::Asked::new(tr!("dialog-open-files"))
+                .multiple(true)
+                .filter(tr!("filter-audio"), ["audio/*"])
+        };
+        self.choosing = Some(self.sender.spawn(async move {
+            let result = files::open(asked).await.map_err(|err| err.to_string());
+            Message::Chosen { replace, result }
+        }));
+    }
+
+    pub(crate) fn load_current(&mut self, start_position: Duration, autoplay: bool) {
+        let Some(track) = self.queue.current().cloned() else {
+            self.stop_playback();
+            return;
+        };
+        self.scrubbing = None;
+        self.last_position = start_position;
+        self.displayed_second = start_position.as_secs();
+        self.prev_restart_ready = start_position > RESTART_THRESHOLD;
+        self.status = if autoplay {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        };
+        self.engine
+            .load(track.path.clone(), start_position, autoplay);
+        self.ensure_waveform(track.path);
+        self.update_spectrum_driver();
+        self.sync_mpris();
+        self.persist_state();
+    }
+
+    /// Stops playback cleanly and disarms `stop_after_current` so manual Stop,
+    /// Clear Queue, `TrackEnded` while armed, and empty-queue transitions all
+    /// leave stop-after-current disarmed.
+    pub(crate) fn stop_playback(&mut self) {
+        self.stop_after_current = false;
+        self.cancel_waveform_task();
+        self.status = PlaybackStatus::Stopped;
+        self.scrubbing = None;
+        self.last_position = Duration::ZERO;
+        self.displayed_second = 0;
+        self.prev_restart_ready = false;
+        self.engine.stop();
+        self.park_spectrum_immediately();
+        self.sync_mpris();
+        self.persist_state();
+    }
+
+    pub(crate) fn cancel_meta_reads(&mut self) {
+        self.meta_cancel.store(true, Ordering::Release);
+        self.meta_cancel = Arc::new(AtomicBool::new(false));
+    }
+
+    pub(crate) fn cancel_waveform_task(&mut self) {
+        self.waveform_cancel.store(true, Ordering::Release);
+        self.waveform_cancel = Arc::new(AtomicBool::new(false));
+        self.waveform_task = None;
+    }
+
+    pub(crate) fn spawn_meta_batch(
+        &self,
+        mut items: Vec<(u64, PathBuf)>,
+        priority_id: Option<u64>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if let Some(pid) = priority_id
+            && let Some(pos) = items.iter().position(|(id, _)| *id == pid)
+            && pos > 0
+        {
+            let first = items.remove(pos);
+            items.insert(0, first);
+        }
+        let cache = self.cache_dir.clone();
+        let cancel = Arc::clone(&self.meta_cancel);
+        let remote = self.sender.remote();
+        meridian_loop::spawn_off_thread(move || {
+            let mut iter = items.into_iter();
+            if let Some((id, path)) = iter.next() {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let meta = metadata::read_track_meta(&path, Some(&cache));
+                if !remote.send(Message::MetaBatch(vec![(id, path, meta)])) {
+                    return;
+                }
+            }
+            let mut chunk = Vec::with_capacity(META_BATCH_SIZE);
+            for (id, path) in iter {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let meta = metadata::read_track_meta(&path, Some(&cache));
+                chunk.push((id, path, meta));
+                if chunk.len() >= META_BATCH_SIZE {
+                    let batch = std::mem::replace(&mut chunk, Vec::with_capacity(META_BATCH_SIZE));
+                    if !remote.send(Message::MetaBatch(batch)) {
+                        return;
+                    }
+                }
+            }
+            if !chunk.is_empty() && !cancel.load(Ordering::Acquire) {
+                let _ = remote.send(Message::MetaBatch(chunk));
+            }
+        });
+    }
+
+    pub(crate) fn ensure_waveform(&mut self, path: PathBuf) {
+        self.cancel_waveform_task();
+        if self.waveforms.contains_key(&path) {
+            return;
+        }
+        let cache = self.cache_dir.clone();
+        let cancel = Arc::clone(&self.waveform_cancel);
+        self.waveform_task = Some(self.sender.spawn_blocking(move || {
+            match waveform::load_or_compute_cancelable(&path, &cache, &cancel) {
+                Ok(waveform) => Message::WaveformReady { path, waveform },
+                Err(error) => {
+                    tracing::debug!("waveform decode failed for {}: {error}", path.display());
+                    Message::WaveformReady {
+                        path,
+                        waveform: None,
+                    }
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn retain_cached_for_queue(&mut self) {
+        let queued: HashSet<&std::path::Path> = self
+            .queue
+            .items()
+            .iter()
+            .map(|item| item.path.as_path())
+            .collect();
+        self.covers
+            .retain(|path, _| queued.contains(path.as_path()));
+        let active_hashes: HashSet<u64> = self
+            .covers
+            .values()
+            .map(|cover| cover.content_hash)
+            .collect();
+        self.cover_blobs
+            .retain(|hash, _| active_hashes.contains(hash));
+        self.waveforms
+            .retain(|path, _| queued.contains(path.as_path()));
+        self.waveform_segments
+            .retain(|path, _| queued.contains(path.as_path()));
+    }
+
+    pub(crate) fn update_spectrum_driver(&mut self) {
+        if self.suspended.get() {
+            self.park_spectrum_immediately();
+            return;
+        }
+        if self.is_playing() || self.spectrum.bars().iter().any(|&v| v > 0.0) {
+            self.schedule_spectrum_tick();
+        } else {
+            self.spectrum_timer = None;
+            self.spectrum_handle.clear();
+        }
+    }
+
+    pub(crate) fn park_spectrum_immediately(&mut self) {
+        self.spectrum_timer = None;
+        self.spectrum.reset();
+        self.spectrum_handle.clear();
+    }
+
+    fn schedule_spectrum_tick(&mut self) {
+        self.spectrum_timer = Some(self.sender.after(SPECTRUM_TICK, Message::SpectrumTick));
+    }
+
+    pub(crate) fn step_spectrum(&mut self) -> bool {
+        if self.suspended.get() {
+            self.park_spectrum_immediately();
+            return false;
+        }
+        if self.is_playing() {
+            self.engine.copy_recent_pcm(&mut self.pcm_scratch);
+            let rate = self.engine.sample_rate();
+            let bars = self.spectrum.analyze(&self.pcm_scratch, rate);
+            self.spectrum_handle.set(bars);
+            self.schedule_spectrum_tick();
+
+            let pos = self.engine.position();
+            self.last_position = pos;
+            self.mpris.set_position(pos);
+            let restart_ready = pos > RESTART_THRESHOLD;
+            if restart_ready != self.prev_restart_ready {
+                self.prev_restart_ready = restart_ready;
+                self.sync_mpris();
+            }
+            let secs = pos.as_secs();
+            if secs != self.displayed_second {
+                self.displayed_second = secs;
+                return true;
+            }
+            return false;
+        }
+        let still_decaying = self.spectrum.decay();
+        if still_decaying {
+            self.spectrum_handle.set(self.spectrum.bars());
+            self.schedule_spectrum_tick();
+        } else {
+            self.spectrum_timer = None;
+            self.spectrum_handle.clear();
+        }
+        false
+    }
+
+    pub(crate) fn apply_meta_batch(&mut self, batch: Vec<(u64, PathBuf, TrackMeta)>) -> bool {
+        let current_id = self.queue.current().map(|item| item.id);
+        let mut current_touched = false;
+        for (id, path, meta) in batch {
+            if current_id == Some(id) {
+                current_touched = true;
+            }
+            self.queue
+                .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
+            if let Some(mut cover) = meta.cover {
+                let shared_bytes = self
+                    .cover_blobs
+                    .entry(cover.content_hash)
+                    .or_insert_with(|| Arc::clone(&cover.bytes));
+                cover.bytes = Arc::clone(shared_bytes);
+                self.covers.insert(path, cover);
+            }
+        }
+        if current_touched {
+            self.sync_mpris();
+        }
+        current_touched || self.playlist_visible
+    }
+
+    pub(crate) fn apply_engine_event(&mut self, event: EngineEvent) -> bool {
+        match event {
+            EngineEvent::Loaded {
+                generation,
+                duration,
+            } => {
+                if generation != self.engine.generation() {
+                    return false;
+                }
+                if let (Some(dur), Some(cur)) = (duration, self.queue.current()) {
+                    let path = cur.path.clone();
+                    self.queue.update_duration_for_path(&path, dur);
+                }
+                self.sync_mpris();
+                true
+            }
+            EngineEvent::TrackEnded { generation } => {
+                if generation != self.engine.generation() {
+                    return false;
+                }
+                // Stop-after-current overrides auto-advance and repeat, then disarms.
+                if self.stop_after_current {
+                    self.stop_playback();
+                    return true;
+                }
+                self.go_next(true);
+                true
+            }
+            EngineEvent::Error {
+                generation,
+                message,
+            } => {
+                if generation != self.engine.generation() {
+                    return false;
+                }
+                self.status = PlaybackStatus::Paused;
+                self.update_spectrum_driver();
+                let name = self
+                    .queue
+                    .current()
+                    .map_or_else(String::new, |item| item.title.clone());
+                self.sender
+                    .toast(tr!("toast-cannot-open", name = name, error = message));
+                self.sync_mpris();
+                true
+            }
+        }
+    }
+
+    pub(crate) fn apply_mpris_command(&mut self, cmd: MprisCommand) -> bool {
+        match cmd {
+            MprisCommand::Play => self.set_playing(true),
+            MprisCommand::Pause => self.set_playing(false),
+            MprisCommand::PlayPause => self.toggle_play_pause(),
+            MprisCommand::Stop => self.stop_playback(),
+            MprisCommand::Next => self.go_next(false),
+            MprisCommand::Previous => self.go_previous(),
+            MprisCommand::SeekOffsetUs(offset_us) => self.seek_by_micros(offset_us),
+            MprisCommand::SetPosition(pos) => self.seek_to(pos),
+            MprisCommand::SetVolume(vol) => self.set_volume(vol, true),
+            MprisCommand::SetShuffle(enabled) => {
+                self.queue.set_shuffle(enabled);
+                self.sync_mpris();
+                self.persist_state();
+            }
+            MprisCommand::SetRepeat(mode) => {
+                self.queue.set_repeat(mode);
+                self.sync_mpris();
+                self.persist_state();
+            }
+            MprisCommand::OpenUri(uri) => {
+                let Some(path) = library::path_of(&uri) else {
+                    return false;
+                };
+                if !self.config.keep_in_background {
+                    self.sender.raise();
+                }
+                self.open_paths(vec![path], self.config.open_mode.replaces());
+                return false;
+            }
+            MprisCommand::Raise => {
+                self.sender.raise();
+                return false;
+            }
+            MprisCommand::Quit => {
+                self.persist_state_sync();
+                self.sender.close();
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn apply_global_shortcuts_event(&mut self, event: GlobalShortcutsEvent) -> bool {
+        match event {
+            GlobalShortcutsEvent::Ready {
+                portal_version,
+                shortcuts,
+            } => {
+                self.global_shortcuts_state = GlobalShortcutsState {
+                    status: GlobalShortcutsStatus::Ready,
+                    portal_version,
+                    can_configure_shortcuts: portal_version >= 2,
+                    shortcuts,
+                };
+                true
+            }
+            GlobalShortcutsEvent::ShortcutsChanged(shortcuts) => {
+                self.global_shortcuts_state.shortcuts = shortcuts;
+                true
+            }
+            GlobalShortcutsEvent::Declined { portal_version } => {
+                self.global_shortcuts_state = GlobalShortcutsState {
+                    status: GlobalShortcutsStatus::Declined,
+                    portal_version,
+                    can_configure_shortcuts: portal_version >= 2,
+                    shortcuts: Vec::new(),
+                };
+                true
+            }
+            GlobalShortcutsEvent::Unavailable => {
+                self.global_shortcuts_state = GlobalShortcutsState {
+                    status: GlobalShortcutsStatus::Unavailable,
+                    portal_version: 0,
+                    can_configure_shortcuts: false,
+                    shortcuts: Vec::new(),
+                };
+                true
+            }
+            GlobalShortcutsEvent::Activated(action) => self.apply_shortcut_action(action),
+            GlobalShortcutsEvent::Deactivated(_) => false,
+        }
+    }
+
+    fn apply_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+        match action {
+            ShortcutAction::Play => self.apply(Message::Play),
+            ShortcutAction::Pause => self.apply(Message::Pause),
+            ShortcutAction::Stop => self.apply(Message::Stop),
+            ShortcutAction::Previous => self.apply(Message::Previous),
+            ShortcutAction::Next => self.apply(Message::Next),
+            ShortcutAction::StopAfterCurrent => self.apply(Message::ToggleStopAfterCurrent),
+        }
+    }
+
+    pub(crate) fn set_open_mode(&mut self, mode: OpenMode) -> bool {
+        if self.config.open_mode == mode {
+            return false;
+        }
+        self.config.open_mode = mode;
+        config::save(&self.settings, self.config.clone());
+        true
+    }
+
+    pub(crate) fn set_keep_in_background(&mut self, keep: bool) -> bool {
+        if self.config.keep_in_background == keep {
+            return false;
+        }
+        self.config.keep_in_background = keep;
+        self.sender.set_keep_in_background(keep);
+        config::save(&self.settings, self.config.clone());
+        true
+    }
+
+    pub(crate) fn apply_config_changed(&mut self, next: Config) -> bool {
+        if self.config == next {
+            return false;
+        }
+        self.config = next;
+        self.sender
+            .set_keep_in_background(self.config.keep_in_background);
+        true
+    }
+
+    pub(crate) fn toggle_play_pause(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        self.set_playing(!self.is_playing());
+    }
+
+    pub(crate) fn set_playing(&mut self, play: bool) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.status == PlaybackStatus::Stopped && play {
+            self.load_current(Duration::ZERO, true);
+            return;
+        }
+        self.status = if play {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        };
+        if play {
+            self.engine.play();
+        } else {
+            self.last_position = self.engine.position();
+            self.engine.pause();
+            self.persist_state();
+        }
+        self.update_spectrum_driver();
+        self.sync_mpris();
+    }
+
+    pub(crate) fn go_next(&mut self, auto_advance: bool) {
+        if self.queue.advance_next(auto_advance).is_some() {
+            self.load_current(Duration::ZERO, true);
+        } else {
+            self.stop_after_current = false;
+            self.status = PlaybackStatus::Stopped;
+            self.last_position = Duration::ZERO;
+            self.displayed_second = 0;
+            self.engine.pause();
+            self.update_spectrum_driver();
+            self.sync_mpris();
+            self.persist_state();
+        }
+    }
+
+    pub(crate) fn go_previous(&mut self) {
+        if self.current_position() > RESTART_THRESHOLD {
+            self.seek_to(Duration::ZERO);
+            return;
+        }
+        if self.queue.step_previous().is_some() {
+            self.load_current(Duration::ZERO, true);
+        } else if self.queue.current().is_some() {
+            self.seek_to(Duration::ZERO);
+        }
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32, persist: bool) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.volume = clamped;
+        if clamped > 0.001 {
+            self.last_nonzero_volume = clamped;
+            if self.muted {
+                self.muted = false;
+                self.engine.set_muted(false);
+            }
+        }
+        self.engine.set_volume(clamped);
+        self.sync_mpris();
+        if persist {
+            self.persist_state();
+        }
+    }
+
+    pub(crate) fn toggle_mute(&mut self) {
+        if !self.muted && self.volume <= 0.001 {
+            let restored = self.last_nonzero_volume.clamp(0.1, 1.0);
+            self.volume = restored;
+            self.engine.set_volume(restored);
+            self.engine.set_muted(false);
+        } else {
+            self.muted = !self.muted;
+            if !self.muted && self.volume <= 0.001 {
+                let restored = self.last_nonzero_volume.clamp(0.1, 1.0);
+                self.volume = restored;
+                self.engine.set_volume(restored);
+            }
+            self.engine.set_muted(self.muted);
+        }
+        self.sync_mpris();
+        self.persist_state();
+    }
+
+    pub(crate) fn apply_scrub(&mut self, share: f32, held: bool) {
+        if !share.is_finite() {
+            return;
+        }
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let duration = self.current_duration(track);
+        if duration.is_zero() {
+            return;
+        }
+        let share = share.clamp(0.0, 1.0);
+        if held {
+            self.scrubbing = Some(share);
+        } else {
+            self.scrubbing = None;
+            let target = duration.mul_f32(share);
+            self.seek_to(target);
+        }
+    }
+
+    pub(crate) fn seek_relative(&mut self, delta_secs: i64) {
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let duration = self.current_duration(track);
+        let current = self.current_position();
+        let target = if delta_secs >= 0 {
+            let advanced = current.saturating_add(Duration::from_secs(delta_secs.unsigned_abs()));
+            if duration.is_zero() {
+                advanced
+            } else {
+                advanced.min(duration)
+            }
+        } else {
+            current.saturating_sub(Duration::from_secs(delta_secs.unsigned_abs()))
+        };
+        self.seek_to(target);
+    }
+
+    pub(crate) fn seek_by_micros(&mut self, offset_us: i64) {
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let duration = self.current_duration(track);
+        let current = self.current_position();
+        let target = if offset_us >= 0 {
+            let advanced = current.saturating_add(Duration::from_micros(offset_us.unsigned_abs()));
+            if duration.is_zero() {
+                advanced
+            } else {
+                advanced.min(duration)
+            }
+        } else {
+            current.saturating_sub(Duration::from_micros(offset_us.unsigned_abs()))
+        };
+        self.seek_to(target);
+    }
+
+    pub(crate) fn seek_to(&mut self, position: Duration) {
+        let duration = self
+            .queue
+            .current()
+            .map_or(Duration::ZERO, |track| self.current_duration(track));
+        let clamped = if duration.is_zero() {
+            position
+        } else {
+            position.min(duration)
+        };
+        self.last_position = clamped;
+        self.displayed_second = clamped.as_secs();
+        self.prev_restart_ready = clamped > RESTART_THRESHOLD;
+        self.engine.seek(clamped);
+        self.mpris.notify_seeked(clamped);
+        self.sync_mpris();
+    }
+
+    pub(crate) fn apply_waveform_ready(
+        &mut self,
+        path: PathBuf,
+        waveform: Option<waveform::Waveform>,
+    ) -> bool {
+        let Some(waveform) = waveform else {
+            return false;
+        };
+        if !self.queue.items().iter().any(|item| item.path == path) {
+            return false;
+        }
+        if !waveform.duration.is_zero() {
+            self.queue
+                .update_duration_for_path(&path, waveform.duration);
+        }
+        let segments = ui::waveform_segments(&waveform.bins);
+        self.waveform_segments.insert(path.clone(), segments);
+        self.waveforms.insert(path, waveform);
+        self.sync_mpris();
+        true
+    }
+}
