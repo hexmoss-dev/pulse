@@ -4,13 +4,14 @@ use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use meridian_toolkit::prelude::*;
 
-use crate::{Message, Pulse, mpris::PlaybackStatus, tr};
+use crate::{Pulse, mpris::PlaybackStatus, tr};
 
 /// Caps in-memory queue history after repeated replace or clear operations.
 const MAX_UNDO_HISTORY: usize = 32;
 
 impl Pulse {
     pub(crate) fn add_collected(&mut self, paths: Vec<PathBuf>, replace: bool) {
+        self.cleared_toast = None;
         if paths.is_empty() {
             self.sender.toast(tr!("toast-no-audio-found"));
             return;
@@ -116,11 +117,8 @@ impl Pulse {
         self.queue.clear();
         self.retain_cached_for_queue();
         self.stop_playback();
-        self.sender.toast_action(
-            tr!("toast-queue-cleared"),
-            tr!("action-undo"),
-            Message::Undo,
-        );
+        self.cleared_toast_gen = self.cleared_toast_gen.wrapping_add(1);
+        self.cleared_toast = Some(self.cleared_toast_gen);
         true
     }
 
@@ -128,6 +126,7 @@ impl Pulse {
         let Some(snapshot) = self.undo_stack.pop_back() else {
             return false;
         };
+        self.cleared_toast = None;
         self.open_generation = self.open_generation.wrapping_add(1);
         self.reorder.cancel();
         self.clear_selection_state();
@@ -259,16 +258,62 @@ impl Pulse {
     }
 
     pub(crate) fn clear_selection(&mut self) -> bool {
-        if self.selected_ids.is_empty() && self.selection_anchor.is_none() {
+        if self.selected_ids.is_empty() && self.selection_anchor.is_none() && !self.selecting {
             return false;
         }
         self.clear_selection_state();
         true
     }
 
+    /// Enters or leaves choosing rows, where presses choose rows instead of
+    /// playing them; leaving lets go of what was chosen.
+    pub(crate) fn set_selecting(&mut self, selecting: bool) -> bool {
+        let selecting = selecting && !self.queue.is_empty();
+        if self.selecting == selecting {
+            return false;
+        }
+        self.selecting = selecting;
+        if !selecting {
+            self.clear_selection_state();
+        }
+        true
+    }
+
+    /// Selects the row `delta` rows from the focused one (the selection's
+    /// anchor, else the current track) and scrolls it into sight.
+    pub(crate) fn select_adjacent(&mut self, delta: isize) -> bool {
+        let items = self.queue.items();
+        let Some(last) = items.len().checked_sub(1) else {
+            return false;
+        };
+        let focused = self
+            .selection_anchor
+            .or_else(|| self.queue.current().map(|item| item.id))
+            .and_then(|id| items.iter().position(|item| item.id == id));
+        let target = focused.map_or(if delta < 0 { last } else { 0 }, |at| {
+            at.saturating_add_signed(delta).min(last)
+        });
+        let id = items[target].id;
+        self.sender.reveal(crate::ui::track_row_key(id));
+        self.set_selection(vec![id])
+    }
+
+    /// Plays the focused row, the selection's anchor.
+    pub(crate) fn play_selected(&mut self) -> bool {
+        let Some(id) = self.selection_anchor else {
+            return false;
+        };
+        if !self.queue.select_id(id) {
+            return false;
+        }
+        self.load_current(Duration::ZERO, true);
+        true
+    }
+
     fn clear_selection_state(&mut self) {
         self.selected_ids.clear();
         self.selection_anchor = None;
+        self.selecting = false;
     }
 
     fn prune_selection(&mut self) {
@@ -278,6 +323,9 @@ impl Pulse {
             && !valid.contains(&anchor)
         {
             self.selection_anchor = self.selected_ids.last().copied();
+        }
+        if self.queue.is_empty() {
+            self.selecting = false;
         }
     }
 

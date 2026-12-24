@@ -1,12 +1,8 @@
-//! Responsive window and stage layout tiers plus drag-hover state.
+//! Main window sizing around the docked or detached playlist, and drag-hover state.
 
 use meridian_toolkit::prelude::*;
 
-use crate::Pulse;
-
-const COMPACT_PAGE_WIDTH_MAX: f32 = 420.0;
-const COMPACT_PAGE_HEIGHT_MAX: f32 = 540.0;
-const ULTRA_COMPACT_PAGE_HEIGHT_MAX: f32 = 340.0;
+use crate::{DEFAULT_WINDOW_SIZE, Pulse};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DropState {
@@ -15,50 +11,62 @@ pub enum DropState {
     Hovering,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum HeightTier {
-    #[default]
-    Regular,
-    Compact,
-    UltraCompact,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct StageLayout {
-    pub compact_width: bool,
-    pub height_tier: HeightTier,
-}
-
-impl StageLayout {
-    pub fn from_page_size(width: f32, height: f32) -> Self {
-        let compact_width = width.is_finite() && width > 0.0 && width <= COMPACT_PAGE_WIDTH_MAX;
-        let height_tier = if height.is_finite() && height > 0.0 {
-            if height < ULTRA_COMPACT_PAGE_HEIGHT_MAX {
-                HeightTier::UltraCompact
-            } else if height < COMPACT_PAGE_HEIGHT_MAX {
-                HeightTier::Compact
-            } else {
-                HeightTier::Regular
-            }
-        } else {
-            HeightTier::Regular
-        };
-        Self {
-            compact_width,
-            height_tier,
-        }
-    }
-}
-
 impl Pulse {
-    pub(crate) fn apply_stage_sized(&mut self, width: f32, height: f32) -> bool {
-        if width.is_finite() && width > 0.0 {
-            self.stage_width = Some(width);
+    pub(crate) fn playlist_docked(&self) -> bool {
+        self.playlist_visible && !self.playlist_detached
+    }
+
+    pub(crate) fn playlist_window_open(&self) -> bool {
+        self.playlist_visible && self.playlist_detached && !self.quitting
+    }
+
+    /// Height of the main window showing the deck alone, once the deck was laid out.
+    pub(crate) fn compact_height(&self) -> Option<u32> {
+        self.deck_height
+            .map(|deck| (self.toolbar_height.get() + deck).ceil() as u32)
+    }
+
+    pub(crate) fn set_playlist_mode(&mut self, visible: bool, detached: bool) -> bool {
+        if (self.playlist_visible, self.playlist_detached) == (visible, detached) {
+            return false;
         }
-        let page_height = self.window_height.map_or(height, |window_h| {
-            (window_h - self.toolbar_height.get()).max(0.0)
-        });
-        self.update_layout(width, page_height)
+        let was_docked = self.playlist_docked();
+        self.playlist_visible = visible;
+        self.playlist_detached = detached;
+        self.reorder.cancel();
+        if self.playlist_docked() != was_docked {
+            self.fit_main_window();
+        }
+        self.persist_state();
+        true
+    }
+
+    /// Grows the main window to the remembered playlist height while the
+    /// playlist is docked, else shrinks it to the height the deck takes.
+    fn fit_main_window(&self) {
+        let width = self
+            .window_size
+            .map_or(0, |(width, _)| width.round() as u32);
+        let height = if self.playlist_docked() {
+            self.expanded_height.unwrap_or(DEFAULT_WINDOW_SIZE.1)
+        } else {
+            self.compact_height().unwrap_or(0)
+        };
+        self.sender.resize(width, height);
+    }
+
+    pub(crate) fn apply_deck_sized(&mut self, height: f32) -> bool {
+        if !height.is_finite() || self.deck_height == Some(height) {
+            return false;
+        }
+        self.deck_height = Some(height);
+        if self.playlist_docked() {
+            return false;
+        }
+        if self.window_size.is_some() {
+            self.fit_main_window();
+        }
+        true
     }
 
     pub(crate) fn apply_window_changed(&mut self, geometry: &WindowGeometry) -> bool {
@@ -66,51 +74,23 @@ impl Pulse {
         if was != geometry.state.suspended {
             self.update_spectrum_driver();
         }
-        if !geometry.height.is_finite() || geometry.height <= 0.0 {
+        if !geometry.width.is_finite()
+            || !geometry.height.is_finite()
+            || geometry.width <= 0.0
+            || geometry.height <= 0.0
+        {
             return false;
         }
-        self.window_height = Some(geometry.height);
-        if geometry.width.is_finite() && geometry.width > 0.0 {
-            self.stage_width = Some(if self.playlist_visible {
-                self.stage_width
-                    .map_or(geometry.width, |w| w.min(geometry.width))
-            } else {
-                geometry.width
-            });
+        self.window_size = Some((geometry.width, geometry.height));
+        let sized_by_person = !geometry.state.maximized && !geometry.state.fullscreen;
+        // A frame still at the deck's height comes before the window grew to
+        // show the docked playlist, so it is not the playlist's height.
+        let taller_than_deck = self
+            .compact_height()
+            .is_none_or(|compact| geometry.height > compact as f32);
+        if self.playlist_docked() && sized_by_person && taller_than_deck {
+            self.expanded_height = Some(geometry.height.round() as u32);
         }
-        let width = self.stage_width.unwrap_or(geometry.width);
-        let page_height = (geometry.height - self.toolbar_height.get()).max(0.0);
-        self.update_layout(width, page_height)
-    }
-
-    fn update_layout(&mut self, width: f32, page_height: f32) -> bool {
-        let next_layout = StageLayout::from_page_size(width, page_height);
-        if self.layout == Some(next_layout) {
-            return false;
-        }
-        self.layout = Some(next_layout);
-        true
-    }
-
-    pub(crate) fn resolved_layout(&self, cx: &Context) -> StageLayout {
-        let toolbar_h = meridian_toolkit::toolbar_height(cx.style().corner_scale);
-        self.toolbar_height.set(toolbar_h);
-        let window_size = cx.size();
-        let window_h = window_size.map(|(_, h)| h).or(self.window_height);
-        let width = match (self.stage_width, window_size) {
-            (Some(stage_w), Some((win_w, _))) => stage_w.min(win_w),
-            (Some(stage_w), None) => stage_w,
-            (None, Some((win_w, _))) => win_w,
-            (None, None) => return self.layout.unwrap_or_default(),
-        };
-        if let Some(height) = window_h {
-            let page_height = (height - toolbar_h).max(0.0);
-            StageLayout::from_page_size(width, page_height)
-        } else {
-            StageLayout {
-                compact_width: width.is_finite() && width > 0.0 && width <= COMPACT_PAGE_WIDTH_MAX,
-                height_tier: self.layout.map_or(HeightTier::Regular, |l| l.height_tier),
-            }
-        }
+        false
     }
 }

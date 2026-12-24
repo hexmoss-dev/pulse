@@ -17,6 +17,7 @@ mod playlist;
 mod queue;
 mod spectrum;
 mod ui;
+mod view;
 mod waveform;
 
 use std::{
@@ -41,15 +42,17 @@ use crate::{
     waveform::Waveform,
 };
 
-pub use crate::layout::{DropState, HeightTier, StageLayout};
+pub use crate::layout::DropState;
 
 pub(crate) const ID: &str = "org.hexmoss.Pulse";
 pub(crate) const SPECTRUM_TICK: Duration = Duration::from_millis(25);
-const SEEK_STEP: Duration = Duration::from_secs(5);
+pub(crate) const SEEK_SECONDS: i64 = 5;
 pub(crate) const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
-const VOLUME_STEP: f32 = 0.05;
-const QUEUE_PANEL_MIN: f32 = 280.0;
-const QUEUE_PANEL_MAX: f32 = 380.0;
+pub(crate) const VOLUME_STEP: f32 = 0.05;
+/// Width of a new main window, and its height while the playlist is docked.
+pub(crate) const DEFAULT_WINDOW_SIZE: (u32, u32) = (480, 720);
+/// Narrowest main window: the transport row and the stacked volume slider fit.
+pub(crate) const MIN_WINDOW_WIDTH: u32 = 360;
 pub(crate) const META_BATCH_SIZE: usize = 16;
 
 fn main() -> ExitCode {
@@ -64,6 +67,14 @@ fn main() -> ExitCode {
 
     let settings = config::app_settings();
     let initial_config = config::load(&settings);
+    let state_file = default_state_file();
+    // A docked playlist opens at its remembered height; the deck alone opens
+    // at the height it takes.
+    let initial_height = queue::load_state(&state_file)
+        .filter(|saved| saved.playlist_visible && !saved.playlist_detached)
+        .map_or(0, |saved| {
+            saved.expanded_height.unwrap_or(DEFAULT_WINDOW_SIZE.1)
+        });
 
     let translators = tr!("translator-credits");
     let translators = if translators == "translator-credits" {
@@ -83,12 +94,12 @@ fn main() -> ExitCode {
 
     Program::new(ID)
         .name(tr!("app-title"))
-        .size(900, 620)
-        .min_size(360, 420)
+        .size(DEFAULT_WINDOW_SIZE.0, initial_height)
+        .min_size(MIN_WINDOW_WIDTH, 0)
         .about(about)
         .keep_in_background(initial_config.keep_in_background)
         .on_arguments_in(cli::parse_arguments)
-        .run(move |sender| Pulse::new(sender, settings, default_state_file(), default_cache_dir()))
+        .run(move |sender| Pulse::new(sender, settings, state_file, default_cache_dir()))
 }
 
 #[derive(Clone)]
@@ -140,6 +151,10 @@ pub enum Message {
     Next,
     Previous,
     SelectTrack(u64),
+    SelectAdjacent(isize),
+    PlaySelected,
+    ToggleSelecting,
+    SetSelecting(bool),
     RemoveTrack(u64),
     RemoveTracks(Vec<u64>),
     RemoveSelectedTracks,
@@ -152,6 +167,7 @@ pub enum Message {
     SelectAllTracks,
     ClearSelection,
     ClearQueue,
+    DismissClearedToast,
     Undo,
     ToggleShuffle,
     CycleRepeat,
@@ -162,15 +178,19 @@ pub enum Message {
     Scrub(f32, bool),
     CancelScrub,
     SeekBy(i64),
-    ToggleQueue,
+    TogglePlaylist,
     SetPlaylistVisible(bool),
     TogglePlaylistDetached,
     SetPlaylistDetached(bool),
+    DetachCarried,
+    AttachDropped,
     SetExpandedHeight(u32),
-    StageSized(f32, f32),
+    DeckSized(f32),
     WindowChanged(WindowGeometry),
+    SetPreferencesOpen(bool),
     SpectrumTick,
     CloseRequested,
+    Quit,
     #[cfg(test)]
     TestPlaced(&'static str, Placed),
 }
@@ -194,6 +214,7 @@ pub struct Pulse {
     pub(crate) undo_stack: VecDeque<QueueSnapshot>,
     pub(crate) selected_ids: Vec<u64>,
     pub(crate) selection_anchor: Option<u64>,
+    pub(crate) selecting: bool,
     pub(crate) stop_after_current: bool,
     pub(crate) spectrum_handle: LevelsHandle,
     pub(crate) spectrum: SpectrumAnalyzer,
@@ -213,13 +234,16 @@ pub struct Pulse {
     pub(crate) playlist_visible: bool,
     pub(crate) playlist_detached: bool,
     pub(crate) expanded_height: Option<u32>,
+    pub(crate) cleared_toast: Option<u64>,
+    pub(crate) cleared_toast_gen: u64,
+    pub(crate) preferences_open: bool,
+    pub(crate) quitting: bool,
     pub(crate) volume: f32,
     pub(crate) last_nonzero_volume: f32,
     pub(crate) muted: bool,
     pub(crate) drop_state: DropState,
-    pub(crate) layout: Option<StageLayout>,
-    pub(crate) stage_width: Option<f32>,
-    pub(crate) window_height: Option<f32>,
+    pub(crate) window_size: Option<(f32, f32)>,
+    pub(crate) deck_height: Option<f32>,
     pub(crate) toolbar_height: Cell<f32>,
     pub(crate) status: PlaybackStatus,
     pub(crate) scrubbing: Option<f32>,
@@ -332,6 +356,7 @@ impl Pulse {
             undo_stack: VecDeque::new(),
             selected_ids: Vec::new(),
             selection_anchor: None,
+            selecting: false,
             stop_after_current: false,
             spectrum_handle: LevelsHandle::new(SPECTRUM_BARS),
             spectrum: SpectrumAnalyzer::new(),
@@ -351,13 +376,16 @@ impl Pulse {
             playlist_visible: false,
             playlist_detached: false,
             expanded_height: None,
+            cleared_toast: None,
+            cleared_toast_gen: 0,
+            preferences_open: false,
+            quitting: false,
             volume: 1.0,
             last_nonzero_volume: 1.0,
             muted: false,
             drop_state: DropState::Idle,
-            layout: None,
-            stage_width: None,
-            window_height: None,
+            window_size: None,
+            deck_height: None,
             toolbar_height: Cell::new(meridian_toolkit::toolbar_height(1.0)),
             status: PlaybackStatus::Stopped,
             scrubbing: None,
@@ -376,29 +404,18 @@ impl Pulse {
         self.status == PlaybackStatus::Playing
     }
 
-    #[expect(dead_code, reason = "used by deck UI transport controls")]
-    pub(crate) fn playback_status(&self) -> PlaybackStatus {
-        self.status
-    }
-
     pub(crate) fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
-    #[expect(dead_code, reason = "used by playlist multi-select view")]
     pub(crate) fn is_selected(&self, id: u64) -> bool {
         self.selected_ids.contains(&id)
     }
 
-    #[expect(dead_code, reason = "used by playlist multi-select view")]
     pub(crate) fn selected_ids(&self) -> &[u64] {
         &self.selected_ids
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by preferences global shortcuts section")
-    )]
     pub(crate) fn can_configure_global_shortcuts(&self) -> bool {
         self.global_shortcuts_state.can_configure_shortcuts
     }
@@ -570,6 +587,7 @@ impl Pulse {
                     }
                     Ok(_) => return false,
                     Err(error) => {
+                        self.cleared_toast = None;
                         self.sender.toast(tr!("toast-cannot-choose", error = error));
                     }
                 }
@@ -667,6 +685,10 @@ impl Pulse {
                     self.load_current(Duration::ZERO, true);
                 }
             }
+            Message::SelectAdjacent(delta) => return self.select_adjacent(delta),
+            Message::PlaySelected => return self.play_selected(),
+            Message::ToggleSelecting => return self.set_selecting(!self.selecting),
+            Message::SetSelecting(selecting) => return self.set_selecting(selecting),
             Message::RemoveTrack(id) => return self.remove_tracks(&[id]),
             Message::RemoveTracks(ids) => return self.remove_tracks(&ids),
             Message::RemoveSelectedTracks => {
@@ -682,6 +704,7 @@ impl Pulse {
             Message::SelectAllTracks => return self.select_all_tracks(),
             Message::ClearSelection => return self.clear_selection(),
             Message::ClearQueue => return self.clear_queue(),
+            Message::DismissClearedToast => return self.cleared_toast.take().is_some(),
             Message::Undo => return self.undo_queue(),
             other => return self.apply_window_message(other),
         }
@@ -690,27 +713,25 @@ impl Pulse {
 
     fn apply_window_message(&mut self, message: Message) -> bool {
         match message {
-            Message::ToggleQueue => {
-                self.playlist_visible = !self.playlist_visible;
-                self.persist_state();
+            Message::TogglePlaylist => {
+                self.set_playlist_mode(!self.playlist_visible, self.playlist_detached)
             }
             Message::SetPlaylistVisible(visible) => {
-                if self.playlist_visible == visible {
-                    return false;
-                }
-                self.playlist_visible = visible;
-                self.persist_state();
+                self.set_playlist_mode(visible, self.playlist_detached)
             }
             Message::TogglePlaylistDetached => {
-                self.playlist_detached = !self.playlist_detached;
-                self.persist_state();
+                self.set_playlist_mode(true, !self.playlist_detached)
             }
-            Message::SetPlaylistDetached(detached) => {
-                if self.playlist_detached == detached {
-                    return false;
-                }
-                self.playlist_detached = detached;
-                self.persist_state();
+            Message::SetPlaylistDetached(detached) => self.set_playlist_mode(true, detached),
+            Message::DetachCarried => {
+                self.set_playlist_mode(true, true);
+                self.sender.carry_window(view::PLAYLIST_WINDOW);
+                true
+            }
+            Message::AttachDropped => {
+                self.drop_state = DropState::Idle;
+                self.set_playlist_mode(true, false);
+                true
             }
             Message::SetExpandedHeight(height) => {
                 let next = (height > 0).then_some(height);
@@ -719,175 +740,34 @@ impl Pulse {
                 }
                 self.expanded_height = next;
                 self.persist_state();
+                true
             }
-            Message::StageSized(width, height) => return self.apply_stage_sized(width, height),
-            Message::WindowChanged(geometry) => return self.apply_window_changed(&geometry),
-            Message::CloseRequested => {
-                self.persist_state_sync();
-                self.sender.close();
-                return false;
+            Message::DeckSized(height) => self.apply_deck_sized(height),
+            Message::WindowChanged(geometry) => self.apply_window_changed(&geometry),
+            Message::SetPreferencesOpen(open) => {
+                let changed = self.preferences_open != open;
+                self.preferences_open = open;
+                changed
+            }
+            Message::CloseRequested | Message::Quit => {
+                self.quit();
+                false
             }
             #[cfg(test)]
             Message::TestPlaced(name, placed) => {
                 self.test_places.insert(name, placed);
-                return false;
+                false
             }
-            _ => return false,
+            _ => false,
         }
-        true
     }
 
-    fn page(&self, cx: &Context) -> Page<Message> {
-        Page::new(ui::page_content(self, cx)).action(
-            icon_button("list-add-symbolic", tr!("action-add-files"))
-                .on_press(Message::ChooseFiles { replace: false }),
-        )
-    }
-
-    fn menu(&self) -> Vec<Vec<MenuItem<Message>>> {
-        let open_section = vec![
-            MenuItem::new(
-                tr!("action-open-files"),
-                Message::ChooseFiles { replace: true },
-            ),
-            MenuItem::new(
-                tr!("action-open-folder"),
-                Message::ChooseFolder { replace: true },
-            ),
-            MenuItem::new(
-                tr!("action-add-files"),
-                Message::ChooseFiles { replace: false },
-            ),
-            MenuItem::new(
-                tr!("action-add-folder"),
-                Message::ChooseFolder { replace: false },
-            ),
-        ];
-        if self.queue.is_empty() && !self.can_undo() {
-            return vec![open_section];
-        }
-        let mut queue_section = Vec::new();
-        if self.can_undo() {
-            queue_section.push(MenuItem::new(tr!("action-undo"), Message::Undo));
-        }
-        if !self.queue.is_empty() {
-            queue_section
-                .push(MenuItem::new(tr!("action-clear-queue"), Message::ClearQueue).destructive());
-        }
-        vec![open_section, queue_section]
-    }
-
-    fn shortcuts() -> Vec<ShortcutSection> {
-        let pair = |label: String, keys: &[&str]| {
-            (
-                label,
-                keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>(),
-            )
-        };
-        let playback = vec![
-            pair(tr!("shortcut-play-pause"), &["space"]),
-            pair(tr!("action-next"), &["<Control>Right"]),
-            pair(tr!("action-previous"), &["<Control>Left"]),
-            pair(tr!("shortcut-seek-forward"), &["Right"]),
-            pair(tr!("shortcut-seek-backward"), &["Left"]),
-            pair(tr!("shortcut-volume-up"), &["Up"]),
-            pair(tr!("shortcut-volume-down"), &["Down"]),
-            pair(tr!("action-mute"), &["m"]),
-            pair(tr!("action-shuffle"), &["s"]),
-            pair(tr!("shortcut-cycle-repeat"), &["r"]),
-            pair(tr!("action-stop-after-current"), &["<Control><Shift>s"]),
-        ];
-        let queue_keys = vec![
-            pair(tr!("action-open-files"), &["<Control>o"]),
-            pair(tr!("action-open-folder"), &["<Control><Shift>o"]),
-            pair(tr!("shortcut-toggle-queue"), &["F8"]),
-            pair(tr!("action-clear-queue"), &["<Control>l"]),
-            pair(tr!("action-undo"), &["<Control>z"]),
-        ];
-        vec![
-            ShortcutSection {
-                title: tr!("shortcut-section-playback"),
-                shortcuts: playback,
-            },
-            ShortcutSection {
-                title: tr!("shortcut-section-queue"),
-                shortcuts: queue_keys,
-            },
-        ]
-    }
-}
-
-impl App for Pulse {
-    type Message = Message;
-
-    fn update(&mut self, message: Message) {
-        let _ = self.apply(message);
-    }
-
-    fn update_changed(&mut self, message: Message) -> bool {
-        self.apply(message)
-    }
-
-    fn subscriptions(&self, _cx: &Context) -> Vec<Subscription<Message>> {
-        vec![
-            self.settings
-                .followed::<Config>()
-                .map(Message::ConfigChanged),
-        ]
-    }
-
-    fn body(&self, cx: &Context) -> Body<Message> {
-        let suspended = cx.suspended();
-        self.suspended.set(suspended);
-        let window_title = self.queue.current().map_or_else(
-            || tr!("app-title"),
-            |track| tr!("window-title", title = track.title.clone()),
-        );
-        let lifted = self.reorder.lifted(|id| {
-            let total = self.queue.len();
-            let current_id = self.queue.current().map(|item| item.id);
-            self.queue
-                .items()
-                .iter()
-                .enumerate()
-                .find(|(_, item)| item.id == *id)
-                .map_or_else(empty, |(idx, item)| {
-                    ui::queue_row(item, idx, total, current_id == Some(*id))
-                })
-        });
-        let seek_secs = i64::try_from(SEEK_STEP.as_secs()).unwrap_or(5);
-
-        let queue_label = if self.playlist_visible {
-            tr!("action-hide-queue")
-        } else {
-            tr!("action-show-queue")
-        };
-        Body::page(self.page(cx))
-            .window_title(window_title)
-            .menu(self.menu())
-            .shortcuts(Self::shortcuts())
-            .info(ui::queue_panel(self))
-            .info_label(queue_label)
-            .info_width(QUEUE_PANEL_MIN, QUEUE_PANEL_MAX)
-            .info_open(self.playlist_visible, Message::ToggleQueue)
-            .over(lifted)
-            .on_window_change(Message::WindowChanged)
-            .on_close(Message::CloseRequested)
-            .shortcut("space", Message::TogglePlayPause)
-            .shortcut("Right", Message::SeekBy(seek_secs))
-            .shortcut("Left", Message::SeekBy(-seek_secs))
-            .shortcut("<Control>Right", Message::Next)
-            .shortcut("<Control>Left", Message::Previous)
-            .shortcut("Up", Message::AdjustVolume(VOLUME_STEP))
-            .shortcut("Down", Message::AdjustVolume(-VOLUME_STEP))
-            .shortcut("m", Message::ToggleMute)
-            .shortcut("s", Message::ToggleShuffle)
-            .shortcut("r", Message::CycleRepeat)
-            .shortcut("<Control><Shift>s", Message::ToggleStopAfterCurrent)
-            .shortcut("<Control>o", Message::ChooseFiles { replace: true })
-            .shortcut("<Control><Shift>o", Message::ChooseFolder { replace: true })
-            .shortcut("<Control>l", Message::ClearQueue)
-            .shortcut("<Control>z", Message::Undo)
+    /// Saves the queue at once, then closes both windows and ends the program.
+    pub(crate) fn quit(&mut self) {
+        self.persist_state_sync();
+        self.quitting = true;
+        self.sender.close();
+        self.sender.quit();
     }
 }
 

@@ -257,20 +257,6 @@ fn undo_preserves_playing_audio_when_present_and_stops_when_absent() {
     assert!(!restarted.with(Pulse::can_undo));
 }
 
-fn active_queue_row_rect(driver: &AppDriver<Pulse>) -> (f32, f32, f32, f32) {
-    driver
-        .drawn_backgrounds()
-        .into_iter()
-        .find(|bg| {
-            bg.rect.x > 500.0
-                && bg.rect.width > 120.0
-                && bg.rect.height > 20.0
-                && bg.rect.height < 90.0
-        })
-        .map(|bg| (bg.rect.x, bg.rect.y, bg.rect.width, bg.rect.height))
-        .expect("active queue row background rectangle")
-}
-
 fn setup_four_track_queue_panel(
     dir: &Path,
 ) -> (
@@ -281,34 +267,16 @@ fn setup_four_track_queue_panel(
     f32,
     f32,
 ) {
-    let tracks: Vec<_> = (1..=4)
-        .map(|i| write_wav(dir, &format!("{i:02}.wav"), 1))
-        .collect();
-    let mut driver = super::new_driver_sized(dir, 900.0, 620.0);
-    driver.send(Message::OpenPaths {
-        paths: tracks.clone(),
-        replace: true,
-    });
-    driver.run_until("4 tracks queued", |d| d.with(|p| p.queue.len() == 4));
-    driver.shortcut("F8");
-    driver.settle();
-
-    let ids: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
-    let (r0_x, r0_y, _, r0_h) = active_queue_row_rect(&driver);
-    driver.send(Message::SelectTrack(ids[3]));
-    let (_, r3_y, _, r3_h) = active_queue_row_rect(&driver);
-    driver.send(Message::SelectTrack(ids[0]));
-    assert!(
-        r3_y > r0_y + r0_h * 2.0,
-        "row 3 ({r3_y}) must lie below row 0 ({r0_y}, h={r0_h})"
-    );
+    let (driver, ids) = super::docked_playlist(dir, 4);
+    let tracks = driver.with(|p| p.queue.items().iter().map(|i| i.path.clone()).collect());
+    let rows = super::PlaylistRows::of(&driver);
     (
         driver,
         tracks,
         ids,
-        r0_x + 8.0,
-        r0_y + r0_h * 0.5,
-        r3_y + r3_h + 12.0,
+        rows.handle_x(false),
+        rows.y(0),
+        rows.below_last(),
     )
 }
 
