@@ -1,7 +1,9 @@
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    process::Command,
+    sync::{Arc, Mutex, mpsc},
+    thread,
 };
 
 use tracing_subscriber::layer::SubscriberExt;
@@ -553,4 +555,66 @@ fn check_readable_file_reports_io_and_non_regular_errors() {
     let err = check_readable_file(dir.path()).expect_err("directory is not a regular file");
     assert!(matches!(err, TrackFileError::NotRegularFile));
     assert_eq!(err.to_string(), "not a regular file");
+}
+
+#[test]
+fn load_state_rejects_non_regular_files_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(load_state(dir.path()).is_none());
+    assert!(load_state(Path::new("/dev/null")).is_none());
+
+    let fifo_path = dir.path().join("state.fifo");
+    let status = Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_for_thread = fifo_path.clone();
+    let handle = thread::spawn(move || {
+        let _ = tx.send(load_state(&fifo_for_thread));
+    });
+
+    let loaded = if let Ok(outcome) = rx.recv_timeout(Duration::from_millis(500)) {
+        handle.join().unwrap();
+        outcome
+    } else {
+        drop(OpenOptions::new().write(true).open(&fifo_path));
+        let _ = handle.join();
+        panic!("loading a FIFO state file blocked instead of rejecting immediately");
+    };
+    assert!(loaded.is_none());
+}
+
+#[test]
+fn load_state_rejects_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized-state.json");
+    let mut payload = String::with_capacity(16 * 1024 * 1024 + 64);
+    payload.push('{');
+    payload.push_str(&" ".repeat(16 * 1024 * 1024 + 32));
+    payload.push('}');
+    fs::write(&path, payload).unwrap();
+
+    assert!(
+        load_state(&path).is_none(),
+        "oversized state.json must be rejected"
+    );
+}
+
+#[test]
+fn load_state_bounded_accepts_exact_limit_and_rejects_streaming_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("exact-state.json");
+    let payload = r#"{"volume":0.5}"#;
+    fs::write(&path, payload).unwrap();
+    let len = fs::metadata(&path).unwrap().len();
+
+    let exact = persistence::load_state_bounded(&path, len).expect("exact limit parses");
+    assert!((exact.volume - 0.5).abs() < 1e-4);
+    assert!(persistence::load_state_bounded(&path, len - 1).is_none());
+
+    // /proc/self/stat reports st_size == 0 while streaming bytes, exercising File::take(max + 1).
+    let proc_stat = Path::new("/proc/self/stat");
+    if proc_stat.exists() {
+        assert!(persistence::load_state_bounded(proc_stat, 8).is_none());
+    }
 }

@@ -1,12 +1,16 @@
 //! Atomic XDG state persistence for the queue, audio settings, and playlist UI layout.
 
 use std::{
-    fs,
+    fs::OpenOptions,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt as _;
 
 use meridian_files::{WriteOptions, write_whole};
 use serde::{Deserialize, Serialize};
@@ -16,6 +20,32 @@ use super::RepeatMode;
 /// Coalesces bursts of background state saves into one atomic disk write while
 /// `save_sync` and `Drop` still flush immediately.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Caps persisted queue state reads so a corrupted or adversarial file cannot
+/// exhaust memory at startup.
+pub const MAX_QUEUE_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Linux `O_NONBLOCK` flag so opening a FIFO returns immediately before `fstat` rejects it.
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = {
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    {
+        0x0080
+    }
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    {
+        0x4000
+    }
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    {
+        0o4000
+    }
+};
 
 /// Serializable state persisted across restarts in `state.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -54,10 +84,31 @@ impl Default for PersistedState {
     }
 }
 
-/// Loads persisted state from `state_file`, returning `None` if missing or invalid.
+/// Loads persisted state from `state_file`, returning `None` if missing, non-regular,
+/// larger than [`MAX_QUEUE_STATE_BYTES`], or invalid.
 pub fn load_state(state_file: &Path) -> Option<PersistedState> {
-    let text = fs::read_to_string(state_file).ok()?;
-    serde_json::from_str(&text).ok()
+    load_state_bounded(state_file, MAX_QUEUE_STATE_BYTES)
+}
+
+pub(super) fn load_state_bounded(state_file: &Path, max_bytes: u64) -> Option<PersistedState> {
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(target_os = "linux")]
+    open.custom_flags(O_NONBLOCK);
+    let file = open.open(state_file).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let initial_cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Persists `state` atomically to `state_file`.
