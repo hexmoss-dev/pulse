@@ -571,35 +571,15 @@ impl Queue {
         }
     }
 
-    /// Restores queue state from persisted data, warning and skipping missing or
-    /// unreadable files while remapping `current` onto the surviving entries.
-    pub fn restore(&mut self, state: &PersistedState) {
+    /// Restores queue state from persisted data in memory without touching the
+    /// filesystem; callers prune missing entries asynchronously via
+    /// [`Self::find_unavailable_ids`].
+    pub fn restore_unchecked(&mut self, state: &PersistedState) {
         self.clear();
-        let mut kept_paths = Vec::new();
-        let mut mapped_current = None;
-        for (idx, path) in state.paths.iter().enumerate() {
-            match check_readable_file(path) {
-                Ok(()) => {
-                    if mapped_current.is_none() && state.current.is_some_and(|cur| idx >= cur) {
-                        mapped_current = Some(kept_paths.len());
-                    }
-                    kept_paths.push(path.clone());
-                }
-                Err(reason) => {
-                    tracing::warn!(
-                        "skipping unavailable queued track {}: {reason}",
-                        path.display()
-                    );
-                }
-            }
-        }
-        self.append(kept_paths);
+        self.append(state.paths.iter().cloned());
         if !self.items.is_empty() {
-            let fallback = self.items.len() - 1;
-            let next_current = Some(match state.current {
-                Some(_) => mapped_current.unwrap_or(fallback),
-                None => 0,
-            });
+            let last = self.items.len() - 1;
+            let next_current = Some(state.current.map_or(0, |cur| cur.min(last)));
             if self.current != next_current {
                 self.current = next_current;
                 self.bump_revision();
@@ -607,6 +587,22 @@ impl Queue {
         }
         self.repeat = state.repeat;
         self.set_shuffle(state.shuffle);
+    }
+
+    /// Returns the IDs of queued items whose paths are missing or unreadable,
+    /// warning once per unavailable file. Intended to run off the UI thread.
+    pub fn find_unavailable_ids(items: &[(u64, PathBuf)]) -> Vec<u64> {
+        let mut missing = Vec::new();
+        for (id, path) in items {
+            if let Err(reason) = check_readable_file(path) {
+                tracing::warn!(
+                    "skipping unavailable queued track {}: {reason}",
+                    path.display()
+                );
+                missing.push(*id);
+            }
+        }
+        missing
     }
 
     fn bump_revision(&mut self) {

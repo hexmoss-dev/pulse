@@ -359,15 +359,18 @@ fn run_worker(
 ) {
     let mut state = WorkerState::new();
     loop {
-        let timeout = if state.playing && state.audio.is_some() && state.output.as_ref().is_some() {
-            POLL_INTERVAL
+        let active = state.playing && state.audio.is_some() && state.output.as_ref().is_some();
+        let first = if active {
+            match rx.recv_timeout(POLL_INTERVAL) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         } else {
-            Duration::from_secs(30)
-        };
-        let first = match rx.recv_timeout(timeout) {
-            Ok(cmd) => Some(cmd),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            }
         };
         if let Some(cmd) = first
             && !dispatch_command(&mut state, shared, cmd, on_event)

@@ -4,14 +4,36 @@ use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 use meridian_toolkit::prelude::*;
 
-use crate::{Pulse, mpris::PlaybackStatus, tr};
+use crate::{OpenOrigin, PendingConfirm, Pulse, UndoToastKind, mpris::PlaybackStatus, tr};
 
 /// Caps in-memory queue history after repeated replace or clear operations.
 const MAX_UNDO_HISTORY: usize = 32;
 
 impl Pulse {
-    pub(crate) fn add_collected(&mut self, paths: Vec<PathBuf>, replace: bool) {
-        self.cleared_toast = None;
+    pub(crate) fn add_collected(&mut self, paths: Vec<PathBuf>, replace: bool, origin: OpenOrigin) {
+        self.undo_toast = None;
+        if paths.is_empty() {
+            self.sender.toast(tr!("toast-no-audio-found"));
+            return;
+        }
+        let interactive = origin != OpenOrigin::External;
+        if replace && interactive && self.queue.len() > 1 {
+            self.pending_confirm = Some(PendingConfirm::ReplaceQueue(paths));
+            self.confirm_in_playlist_window =
+                origin == OpenOrigin::PlaylistWindow && self.playlist_window_open();
+            return;
+        }
+        self.apply_collected(paths, replace, !interactive);
+    }
+
+    pub(crate) fn apply_collected(
+        &mut self,
+        paths: Vec<PathBuf>,
+        replace: bool,
+        show_replaced_toast: bool,
+    ) {
+        self.pending_confirm = None;
+        self.undo_toast = None;
         if paths.is_empty() {
             self.sender.toast(tr!("toast-no-audio-found"));
             return;
@@ -41,15 +63,68 @@ impl Pulse {
             self.sync_mpris();
             self.persist_state();
         }
+        if replace && !was_empty && show_replaced_toast {
+            self.show_undo_toast(UndoToastKind::Replaced);
+        }
+    }
+
+    pub(crate) fn request_remove_selected_tracks(&mut self) -> bool {
+        let mut seen = HashSet::new();
+        let valid: Vec<u64> = self
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|id| self.queue.index_of(*id).is_some() && seen.insert(*id))
+            .collect();
+        if valid.is_empty() {
+            return false;
+        }
+        if valid.len() == 1 {
+            return self.remove_tracks(&valid);
+        }
+        self.pending_confirm = Some(PendingConfirm::RemoveTracks(valid));
+        self.confirm_in_playlist_window = self.playlist_window_open();
+        true
     }
 
     pub(crate) fn remove_tracks(&mut self, ids: &[u64]) -> bool {
         if ids.is_empty() {
             return false;
         }
+        if !ids.iter().any(|id| self.queue.index_of(*id).is_some()) {
+            return false;
+        }
+        self.push_undo_snapshot();
         let prev_len = self.queue.len();
         let was_playing = self.is_playing();
         let current_changed = self.queue.remove_ids(ids);
+        if self.queue.len() == prev_len {
+            self.undo_stack.pop_back();
+            return false;
+        }
+        self.reorder.cancel();
+        self.prune_selection();
+        self.retain_cached_for_queue();
+        if current_changed {
+            self.load_current(Duration::ZERO, was_playing);
+        } else {
+            self.sync_mpris();
+            self.persist_state();
+        }
+        true
+    }
+
+    pub(crate) fn prune_unavailable_restored(
+        &mut self,
+        generation: u64,
+        missing_ids: &[u64],
+    ) -> bool {
+        if generation != self.open_generation || missing_ids.is_empty() {
+            return false;
+        }
+        let prev_len = self.queue.len();
+        let was_playing = self.is_playing();
+        let current_changed = self.queue.remove_ids(missing_ids);
         if self.queue.len() == prev_len {
             return false;
         }
@@ -112,10 +187,40 @@ impl Pulse {
         was_dragging || self.reorder.dragging().is_some() || moved
     }
 
+    pub(crate) fn request_clear_queue(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        self.pending_confirm = Some(PendingConfirm::ClearQueue);
+        self.confirm_in_playlist_window = self.playlist_window_open();
+        true
+    }
+
+    pub(crate) fn dismiss_confirm(&mut self) -> bool {
+        self.confirm_in_playlist_window = false;
+        self.pending_confirm.take().is_some()
+    }
+
+    pub(crate) fn confirm_pending(&mut self) -> bool {
+        self.confirm_in_playlist_window = false;
+        let Some(pending) = self.pending_confirm.take() else {
+            return false;
+        };
+        match pending {
+            PendingConfirm::ClearQueue => self.clear_queue(),
+            PendingConfirm::RemoveTracks(ids) => self.remove_tracks(&ids),
+            PendingConfirm::ReplaceQueue(paths) => {
+                self.apply_collected(paths, true, false);
+                true
+            }
+        }
+    }
+
     pub(crate) fn clear_queue(&mut self) -> bool {
         if self.queue.is_empty() {
             return false;
         }
+        self.pending_confirm = None;
         self.push_undo_snapshot();
         self.open_generation = self.open_generation.wrapping_add(1);
         self.reorder.cancel();
@@ -124,16 +229,21 @@ impl Pulse {
         self.queue.clear();
         self.retain_cached_for_queue();
         self.stop_playback();
-        self.cleared_toast_gen = self.cleared_toast_gen.wrapping_add(1);
-        self.cleared_toast = Some(self.cleared_toast_gen);
+        self.show_undo_toast(UndoToastKind::Cleared);
         true
+    }
+
+    fn show_undo_toast(&mut self, kind: UndoToastKind) {
+        self.undo_toast_gen = self.undo_toast_gen.wrapping_add(1);
+        self.undo_toast = Some((self.undo_toast_gen, kind));
     }
 
     pub(crate) fn undo_queue(&mut self) -> bool {
         let Some(snapshot) = self.undo_stack.pop_back() else {
             return false;
         };
-        self.cleared_toast = None;
+        self.pending_confirm = None;
+        self.undo_toast = None;
         self.open_generation = self.open_generation.wrapping_add(1);
         self.reorder.cancel();
         self.clear_selection_state();
@@ -340,7 +450,7 @@ impl Pulse {
         true
     }
 
-    fn clear_selection_state(&mut self) {
+    pub(crate) fn clear_selection_state(&mut self) {
         if !self.selected_ids.is_empty() || self.selecting {
             self.selected_ids.clear();
             self.selected_set.clear();

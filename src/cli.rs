@@ -7,6 +7,36 @@ use meridian_toolkit::OpenTarget;
 
 use crate::{Message, config::OpenMode};
 
+const HELP_TEXT: &str = "\
+Usage: pulse [OPTIONS] [PATH|URI...]
+
+Play audio files and folders.
+
+Options:
+      --replace     Replace the playlist with the given paths
+      --append      Append the given paths to the playlist
+  -h, --help        Print help and exit
+  -V, --version     Print version and exit
+
+Examples:
+  pulse
+  pulse --replace ~/Music/Album
+  pulse --append track.flac
+";
+
+/// Handles `-h`/`--help` and `-V`/`--version` before connecting to a display.
+pub fn early_exit(arguments: &[String]) -> Option<String> {
+    for arg in arguments {
+        match arg.as_str() {
+            "--" => break,
+            "-h" | "--help" => return Some(HELP_TEXT.to_owned()),
+            "-V" | "--version" => return Some(format!("pulse {}\n", env!("CARGO_PKG_VERSION"))),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parses command-line arguments (or `org.freedesktop.Application::Open` URIs)
 /// relative to `cwd`, honoring `--replace` and `--append` overrides.
 pub fn parse_arguments(arguments: &[String], cwd: Option<&Path>) -> Vec<Message> {

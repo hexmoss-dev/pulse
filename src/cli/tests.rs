@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::parse_arguments;
+use super::{early_exit, parse_arguments};
 use crate::{Message, config::OpenMode};
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -65,4 +65,20 @@ fn empty_or_flags_only_arguments_emit_no_open_message() {
     assert!(parse_arguments(&args(&["--replace"]), Some(Path::new("/music"))).is_empty());
     assert!(parse_arguments(&args(&["--append", "--unknown"]), None).is_empty());
     assert!(parse_arguments(&args(&["https://example.com/live.ogg"]), None).is_empty());
+}
+
+#[test]
+fn help_and_version_exit_early_unless_after_double_dash() {
+    let help = early_exit(&args(&["--help"])).expect("--help output");
+    assert!(help.contains("Usage: pulse"));
+    assert!(help.contains("--replace"));
+    assert!(help.contains("--append"));
+    assert!(early_exit(&args(&["-h"])).is_some());
+
+    let version = early_exit(&args(&["--version"])).expect("--version output");
+    assert!(version.contains(env!("CARGO_PKG_VERSION")));
+    assert!(early_exit(&args(&["-V"])).is_some());
+
+    assert!(early_exit(&args(&["--", "--help"])).is_none());
+    assert!(early_exit(&args(&["track.flac"])).is_none());
 }

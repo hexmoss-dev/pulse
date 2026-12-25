@@ -2,10 +2,10 @@
 //! via Symphonia, with clean filename fallbacks and on-disk cover caching for MPRIS.
 
 use std::{
-    fs::{self, File},
+    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 use meridian_files::{WriteOptions, write_whole};
@@ -189,8 +189,9 @@ impl ExtractedTags {
             .filter(|text| !text.trim().is_empty());
         let album = self.album.filter(|text| !text.trim().is_empty());
         let cover = self.cover.map(|(bytes, mime)| {
-            let cached_path = cache_dir.and_then(|dir| write_cover_cache(dir, path, &mime, &bytes));
             let content_hash = stable_hash(&bytes);
+            let cached_path =
+                cache_dir.and_then(|dir| write_cover_cache(dir, content_hash, &mime, &bytes));
             CoverArt {
                 bytes: Arc::from(bytes),
                 content_hash,
@@ -207,11 +208,16 @@ impl ExtractedTags {
     }
 }
 
-fn write_cover_cache(cache_dir: &Path, path: &Path, mime: &str, bytes: &[u8]) -> Option<PathBuf> {
-    let stamp = file_stamp_key(path);
-    let key = stable_hash(format!("{}:{stamp}", path.display()).as_bytes());
+fn write_cover_cache(
+    cache_dir: &Path,
+    content_hash: u64,
+    mime: &str,
+    bytes: &[u8],
+) -> Option<PathBuf> {
     let ext = cover_extension(mime);
-    let dest = cache_dir.join("covers").join(format!("{key:016x}.{ext}"));
+    let dest = cache_dir
+        .join("covers")
+        .join(format!("{content_hash:016x}.{ext}"));
     if dest.exists() {
         return Some(dest);
     }
@@ -220,19 +226,6 @@ fn write_cover_cache(cache_dir: &Path, path: &Path, mime: &str, bytes: &[u8]) ->
         return None;
     }
     Some(dest)
-}
-
-fn file_stamp_key(path: &Path) -> String {
-    let Ok(meta) = fs::metadata(path) else {
-        return String::new();
-    };
-    let size = meta.len();
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |dur| (dur.as_secs(), dur.subsec_nanos()));
-    format!("{size}:{}:{}", modified.0, modified.1)
 }
 
 fn cover_extension(mime: &str) -> &'static str {
@@ -248,7 +241,43 @@ fn cover_extension(mime: &str) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs;
+
     use super::*;
+
+    #[test]
+    fn identical_embedded_covers_share_one_cached_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut bytes = id3v2_tag(&[
+            id3v2_text_frame(*b"TIT2", "Track"),
+            id3v2_apic_frame("image/png", 3, &cover),
+        ]);
+        bytes.extend_from_slice(&test_flac_bytes(&[]));
+        let a = dir.path().join("01.flac");
+        let b = dir.path().join("02.flac");
+        fs::write(&a, &bytes).unwrap();
+        fs::write(&b, &bytes).unwrap();
+
+        let meta_a = read_track_meta(&a, Some(dir.path()));
+        let meta_b = read_track_meta(&b, Some(dir.path()));
+        let path_a = meta_a
+            .cover
+            .expect("cover a")
+            .cached_path
+            .expect("cached a");
+        let path_b = meta_b
+            .cover
+            .expect("cover b")
+            .cached_path
+            .expect("cached b");
+        assert_eq!(path_a, path_b);
+        let cover_files = fs::read_dir(dir.path().join("covers"))
+            .unwrap()
+            .flatten()
+            .count();
+        assert_eq!(cover_files, 1);
+    }
 
     #[test]
     fn missing_or_untagged_file_falls_back_to_filename_stem() {

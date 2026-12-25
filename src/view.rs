@@ -4,12 +4,16 @@
 
 use std::{sync::OnceLock, time::Duration};
 
-use meridian_toolkit::{prelude::*, toolbar_height};
+use meridian_toolkit::{prelude::*, surface::WindowOptions, toolbar_height};
 
-use crate::{MIN_WINDOW_WIDTH, Message, Pulse, SEEK_SECONDS, VOLUME_STEP, config::Config, tr, ui};
+use crate::{
+    MIN_WINDOW_WIDTH, Message, Pulse, SEEK_SECONDS, UndoToastKind, VOLUME_STEP, config::Config, tr,
+    ui,
+};
 
 pub(crate) const PLAYLIST_WINDOW: &str = "playlist";
 const PLAYLIST_WINDOW_SIZE: (u32, u32) = (400, 600);
+const PLAYLIST_WINDOW_MIN_HEIGHT: u32 = 280;
 const UNDO_TOAST_TIMEOUT: Duration = Duration::from_secs(8);
 static SHORTCUT_SECTIONS: OnceLock<Vec<ShortcutSection>> = OnceLock::new();
 
@@ -68,34 +72,57 @@ impl Pulse {
     }
 
     fn playlist_window(&self) -> ExtraWindow<Message> {
-        let page = Page::new(ui::playlist_window_content(self))
-            .title(ui::playlist_title(self))
+        let select_btn = ui::select_toggle(self, false);
+        let title = ui::playlist_title(self);
+        let lifted = ui::lifted_row(self);
+        let pill_actions = ui::selection_actions(self);
+        let undo_toast = self.undo_toast;
+        let confirm = self
+            .confirm_in_playlist_window
+            .then(|| ui::confirm_dialog(self))
+            .flatten();
+        let selecting = self.selecting;
+        let visible = self.playlist_visible;
+        let show_drop_halo = self.drop_state == crate::DropState::HoveringPlaylist;
+        let queue_len = self.queue.len();
+        let track_list = ui::playlist_window_list(self);
+        ExtraWindow::new(PLAYLIST_WINDOW, tr!("playlist-heading"), move |win_cx| {
+            let page = Page::new(ui::playlist_window_content(
+                queue_len,
+                track_list,
+                show_drop_halo,
+                win_cx,
+            ))
+            .title(title)
             .action(add_button())
-            .action(ui::select_toggle(self))
+            .action(select_btn)
             .action(
                 icon_button("view-restore-symbolic", tr!("action-attach-playlist"))
                     .on_press(Message::SetPlaylistDetached(false)),
             )
-            .when(self.selecting, |page| {
-                page.action_pill(ui::selection_actions(self))
-            });
-        let lifted = ui::lifted_row(self);
-        let cleared_toast = self.cleared_toast;
-        let selecting = self.selecting;
-        ExtraWindow::new(PLAYLIST_WINDOW, tr!("playlist-heading"), move |win_cx| {
+            .when(selecting, |page| page.action_pill(pill_actions));
             let mut over: Vec<View<Message>> = Vec::new();
             over.extend(lifted);
-            if let Some(notice) = cleared_toast_view(cleared_toast, win_cx.suspended()) {
+            if let Some(notice) = undo_toast_view(undo_toast, win_cx.suspended()) {
                 over.push(notice);
+            }
+            if let Some(dialog) = confirm {
+                over.push(dialog);
             }
             let body = Body::page(page)
                 .shortcuts(shortcut_sections())
                 .over(over)
+                .window_min_size(MIN_WINDOW_WIDTH, PLAYLIST_WINDOW_MIN_HEIGHT)
                 .on_close(Message::SetPlaylistDetached(false))
                 .shortcut("<Control>q", Message::Quit);
-            bind_shortcuts(body, selecting)
+            bind_shortcuts(body, visible, selecting)
         })
-        .size(PLAYLIST_WINDOW_SIZE.0, PLAYLIST_WINDOW_SIZE.1)
+        .options(
+            WindowOptions::new()
+                .title(tr!("playlist-heading"))
+                .tag(PLAYLIST_WINDOW)
+                .size(PLAYLIST_WINDOW_SIZE.0, PLAYLIST_WINDOW_SIZE.1),
+        )
         .window_menu(false)
     }
 }
@@ -120,7 +147,6 @@ impl App for Pulse {
     }
 
     fn body(&self, cx: &Context) -> Body<Message> {
-        self.suspended.set(cx.suspended());
         self.toolbar_height
             .set(toolbar_height(cx.style().corner_scale));
         let window_title = self.queue.current().map_or_else(
@@ -134,15 +160,20 @@ impl App for Pulse {
             over.extend(ui::lifted_row(self));
         }
         if !self.playlist_window_open()
-            && let Some(notice) = cleared_toast_view(self.cleared_toast, cx.suspended())
+            && let Some(notice) = undo_toast_view(self.undo_toast, cx.suspended())
         {
             over.push(notice);
         }
         if self.preferences_open {
             over.push(ui::preferences_dialog(self));
         }
+        if (!self.confirm_in_playlist_window || !self.playlist_window_open())
+            && let Some(dialog) = ui::confirm_dialog(self)
+        {
+            over.push(dialog);
+        }
         // The deck always shows whole; without the docked playlist below it,
-        // the window is no taller than the deck either.
+        // a floating window is no taller than the deck either.
         let body = Body::page(self.main_page(cx))
             .window_title(window_title)
             .menu(self.menu())
@@ -151,10 +182,11 @@ impl App for Pulse {
             .on_window_change(Message::WindowChanged)
             .on_close(Message::CloseRequested)
             .window_min_size(MIN_WINDOW_WIDTH, compact.unwrap_or(0))
-            .when_some(compact.filter(|_| !docked), |body, height| {
-                body.window_max_size(0, height)
-            });
-        bind_shortcuts(body, self.selecting)
+            .when_some(
+                compact.filter(|_| !docked && !self.window_constrained),
+                |body, height| body.window_max_size(0, height),
+            );
+        bind_shortcuts(body, self.playlist_visible, self.selecting)
     }
 
     fn windows(&self) -> Vec<ExtraWindow<Message>> {
@@ -171,16 +203,23 @@ fn add_button() -> Button<Message> {
         .on_press(Message::ChooseFiles { replace: false })
 }
 
-fn cleared_toast_view(generation: Option<u64>, suspended: bool) -> Option<View<Message>> {
-    let generation = generation?;
-    let notice = toast(tr!("toast-playlist-cleared"), Message::DismissClearedToast)
-        .action(tr!("action-undo"), Message::Undo);
+fn undo_toast_view(
+    toast_state: Option<(u64, UndoToastKind)>,
+    suspended: bool,
+) -> Option<View<Message>> {
+    let (generation, kind) = toast_state?;
+    let label_text = match kind {
+        UndoToastKind::Cleared => tr!("toast-playlist-cleared"),
+        UndoToastKind::Replaced => tr!("toast-playlist-replaced"),
+    };
+    let notice =
+        toast(label_text, Message::DismissUndoToast).action(tr!("action-undo"), Message::Undo);
     let notice = if suspended {
         notice
     } else {
         notice.timeout(UNDO_TOAST_TIMEOUT)
     };
-    Some(notice.key(("cleared-toast", generation)).into())
+    Some(notice.key(("undo-toast", generation)).into())
 }
 
 fn playback_shortcuts() -> [(&'static [&'static str], Message); 11] {
@@ -283,8 +322,22 @@ fn shortcut_sections() -> Vec<ShortcutSection> {
         .clone()
 }
 
-fn bind_shortcuts(mut body: Body<Message>, selecting: bool) -> Body<Message> {
+fn bind_shortcuts(
+    mut body: Body<Message>,
+    playlist_visible: bool,
+    selecting: bool,
+) -> Body<Message> {
     for (keys, message) in playback_shortcuts().into_iter().chain(playlist_shortcuts()) {
+        let needs_visible_playlist = matches!(
+            message,
+            Message::SelectAdjacent(_)
+                | Message::PlaySelected
+                | Message::MoveSelectedTracks(_)
+                | Message::RemoveSelectedTracks
+        );
+        if needs_visible_playlist && !playlist_visible {
+            continue;
+        }
         for &key in keys {
             body = body.shortcut(key, message.clone());
         }

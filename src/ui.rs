@@ -1,5 +1,5 @@
 //! View builders for Pulse: the player deck, the docked and detached
-//! playlist, and the preferences dialog.
+//! playlist, confirmation alerts, and the preferences dialog.
 
 mod deck;
 mod playlist;
@@ -14,10 +14,10 @@ pub use self::deck::{placeholder_waveform_segments, waveform_segments};
 pub use self::playlist::pressed_with;
 pub use self::playlist::{
     PLAYLIST_DRAG, TrackListCache, lifted_row, playlist_title, playlist_window_content,
-    select_toggle, selection_actions, track_row_key,
+    playlist_window_list, select_toggle, selection_actions, track_row_key,
 };
 pub use self::preferences::preferences_dialog;
-use crate::{DropState, Message, Pulse, tr};
+use crate::{DropState, Message, PendingConfirm, Pulse, tr};
 
 const DROP_INSET: f32 = 8.0;
 
@@ -36,7 +36,7 @@ pub fn page_content(pulse: &Pulse, cx: &Context) -> View<Message> {
         parts.push(playlist::docked_panel(pulse));
     }
     let mut layers: Vec<View<Message>> = vec![column(parts).expand().into()];
-    if pulse.drop_state == DropState::Hovering {
+    if pulse.drop_state == DropState::HoveringPlayer {
         layers.push(drop_halo(cx));
     }
     let attaches = pulse.playlist_detached;
@@ -48,7 +48,7 @@ pub fn page_content(pulse: &Pulse, cx: &Context) -> View<Message> {
         .into()
 }
 
-fn drop_halo(cx: &Context) -> View<Message> {
+pub(crate) fn drop_halo(cx: &Context) -> View<Message> {
     let ws = cx.window_state();
     let halo = empty()
         .expand()
@@ -63,6 +63,40 @@ fn drop_halo(cx: &Context) -> View<Message> {
     } else {
         halo.radius_within(style::WINDOW_RADIUS, DROP_INSET)
     }
+}
+
+/// Modal confirmation alert for destructive queue actions.
+pub fn confirm_dialog(pulse: &Pulse) -> Option<View<Message>> {
+    let pending = pulse.pending_confirm.as_ref()?;
+    let (title, body, confirm_label) = match pending {
+        PendingConfirm::ClearQueue => (
+            tr!("confirm-clear-playlist-title"),
+            tr!("confirm-clear-playlist-body", count = pulse.queue.len()),
+            tr!("action-clear"),
+        ),
+        PendingConfirm::RemoveTracks(ids) => {
+            let count = ids.len();
+            (
+                tr!("confirm-remove-tracks-title", count = count),
+                tr!("confirm-remove-tracks-body", count = count),
+                tr!("action-remove-selected"),
+            )
+        }
+        PendingConfirm::ReplaceQueue(_) => (
+            tr!("confirm-replace-playlist-title"),
+            tr!("confirm-replace-playlist-body", count = pulse.queue.len()),
+            tr!("action-replace"),
+        ),
+    };
+    Some(
+        alert(title)
+            .body(body)
+            .answer(tr!("action-cancel"), Answer::Plain, Message::DismissConfirm)
+            .answer(confirm_label, Answer::Destructive, Message::ConfirmPending)
+            .escape(Message::DismissConfirm)
+            .key("confirm-dialog")
+            .into(),
+    )
 }
 
 /// Formats a duration as `m:ss` (or `h:mm:ss` for tracks 1 hour or longer).
@@ -90,10 +124,10 @@ pub fn dropped_on_player(event: DropEvent, attaches: bool) -> Option<Message> {
         return None;
     }
     Some(match event.phase {
-        DropPhase::Over => Message::DropHover(true),
-        DropPhase::Dropped(DropData::Files(uris)) => dropped_files(&uris),
+        DropPhase::Over => Message::DropHover(DropState::HoveringPlayer),
+        DropPhase::Dropped(DropData::Files(uris)) => dropped_files(&uris, false),
         DropPhase::Dropped(DropData::Internal(_)) => Message::AttachDropped,
-        DropPhase::Left | DropPhase::Dropped(_) => Message::DropHover(false),
+        DropPhase::Left | DropPhase::Dropped(_) => Message::DropHover(DropState::Idle),
     })
 }
 
@@ -104,15 +138,18 @@ pub fn dropped_on_playlist(event: DropEvent) -> Option<Message> {
         return None;
     }
     Some(match event.phase {
-        DropPhase::Dropped(DropData::Files(uris)) => dropped_files(&uris),
-        DropPhase::Over | DropPhase::Left | DropPhase::Dropped(_) => Message::DropHover(false),
+        DropPhase::Over => Message::DropHover(DropState::HoveringPlaylist),
+        DropPhase::Dropped(DropData::Files(uris)) => dropped_files(&uris, true),
+        DropPhase::Left | DropPhase::Dropped(_) => Message::DropHover(DropState::Idle),
     })
 }
 
-fn dropped_files(uris: &[String]) -> Message {
-    Message::DropFiles(
-        uris.iter()
+fn dropped_files(uris: &[String], from_playlist: bool) -> Message {
+    Message::DropFiles {
+        paths: uris
+            .iter()
             .filter_map(|uri| crate::library::path_of(uri))
             .collect(),
-    )
+        from_playlist,
+    }
 }

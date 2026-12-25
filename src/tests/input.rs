@@ -75,6 +75,8 @@ fn taps_play_rows_and_choosing_rows_taps_choose_them_for_the_action_pill() {
     assert_eq!(queued_ids(&driver), [ids[1], ids[0], ids[2], ids[3]]);
 
     driver.press("Remove");
+    assert!(driver.shows("Remove 2 Tracks?"));
+    driver.press("Remove");
     assert_eq!(queued_ids(&driver), [ids[1], ids[2]]);
     assert_eq!(selected(&driver), [] as [u64; 0]);
 
@@ -116,6 +118,8 @@ fn keys_move_the_selection_play_remove_reorder_undo_and_set_the_volume() {
     assert_eq!(queued_ids(&driver), [ids[0], ids[1]]);
 
     driver.shortcut("<Control>l");
+    assert!(driver.shows("Clear Playlist?"));
+    driver.press("Clear");
     assert!(driver.with(|p| p.queue.is_empty()));
     driver.shortcut("<Control>z");
     assert_eq!(queued_ids(&driver), [ids[0], ids[1]]);
@@ -177,6 +181,8 @@ fn emptying_the_playlist_leaves_choosing_mode() {
     assert!(driver.shows("Done"));
 
     driver.press("Clear Playlist");
+    assert!(driver.shows("Clear Playlist?"));
+    driver.press("Clear");
     assert!(driver.with(|p| p.queue.is_empty()));
     assert!(!driver.with(|p| p.selecting));
     assert!(!driver.shows("0 Selected"));
@@ -193,6 +199,8 @@ fn emptying_the_playlist_leaves_choosing_mode() {
     driver.press("Select Tracks");
     driver.send(Message::SelectAllTracks);
     assert!(driver.shows("2 Selected"));
+    driver.press("Remove");
+    assert!(driver.shows("Remove 2 Tracks?"));
     driver.press("Remove");
     assert!(driver.with(|p| p.queue.is_empty()));
     assert!(!driver.with(|p| p.selecting));
@@ -211,6 +219,8 @@ fn emptying_the_playlist_leaves_choosing_mode() {
     driver.press("Select Tracks");
     assert!(driver.with(|p| p.selecting));
     driver.press("Clear Playlist");
+    assert!(driver.shows("Clear Playlist?"));
+    driver.press("Clear");
     assert!(!driver.with(|p| p.selecting));
     assert!(!driver.shows("0 Selected"));
     assert!(!driver.shows("Done"));
@@ -222,6 +232,9 @@ fn undo_dismisses_the_playlist_cleared_toast() {
     let (mut driver, ids) = docked_playlist(dir.path(), 2);
 
     driver.press("Clear Playlist");
+    assert!(driver.shows("Clear Playlist?"));
+    assert!(!driver.shows("Playlist cleared"));
+    driver.press("Clear");
     assert!(driver.shows("Playlist cleared"), "{:?}", driver.texts());
 
     driver.shortcut("<Control>z");
@@ -234,6 +247,7 @@ fn undo_dismisses_the_playlist_cleared_toast() {
 
     // Clicking the toast's Undo button also restores and dismisses it.
     driver.press("Clear Playlist");
+    driver.press("Clear");
     assert!(driver.shows("Playlist cleared"));
     driver.press("Undo");
     assert_eq!(queued_ids(&driver), ids);
@@ -241,18 +255,105 @@ fn undo_dismisses_the_playlist_cleared_toast() {
 
     // Dismissing the toast explicitly hides it without changing the playlist.
     driver.press("Clear Playlist");
+    driver.press("Clear");
     assert!(driver.shows("Playlist cleared"));
-    driver.send(Message::DismissClearedToast);
+    driver.send(Message::DismissUndoToast);
     assert!(!driver.shows("Playlist cleared"));
     assert!(driver.with(|p| p.queue.is_empty()));
 
-    // Clearing in a detached playlist window shows the toast and Ctrl+Z clears it.
+    // Clearing in a detached playlist window shows the confirm & toast and Ctrl+Z clears it.
     driver.shortcut("<Control>z");
     driver.press("Detach Playlist");
     driver.press("Clear Playlist");
+    assert!(driver.shows("Clear Playlist?"));
+    driver.press("Clear");
     assert!(driver.shows("Playlist cleared"));
     driver.focus("Attach Playlist");
     driver.shortcut("<Control>z");
     assert_eq!(queued_ids(&driver), ids);
     assert!(!driver.shows("Playlist cleared"));
+}
+
+#[test]
+fn clear_queue_requires_confirmation_and_escape_or_cancel_keeps_playlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = docked_playlist(dir.path(), 3);
+
+    driver.shortcut("<Control>l");
+    assert!(driver.shows("Clear Playlist?"));
+    assert!(driver.shows(
+        "Remove 3 tracks from the playlist? Playback will stop. You can undo this before quitting."
+    ));
+    assert_eq!(queued_ids(&driver), ids);
+    assert!(!driver.shows("Playlist cleared"));
+
+    driver.shortcut("Escape");
+    assert!(!driver.shows("Clear Playlist?"));
+    assert_eq!(queued_ids(&driver), ids);
+
+    driver.press("Clear Playlist");
+    assert!(driver.shows("Clear Playlist?"));
+    driver.press("Cancel");
+    assert!(!driver.shows("Clear Playlist?"));
+    assert_eq!(queued_ids(&driver), ids);
+
+    driver.press("Clear Playlist");
+    driver.press("Clear");
+    assert!(driver.with(|p| p.queue.is_empty()));
+    assert!(driver.shows("Playlist cleared"));
+    driver.shortcut("<Control>z");
+    assert_eq!(queued_ids(&driver), ids);
+}
+
+#[test]
+fn bulk_remove_requires_confirmation_and_all_removals_are_undoable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = docked_playlist(dir.path(), 4);
+
+    // Single-track removal is instant and undoable with Ctrl+Z.
+    driver.send(Message::SetSelection(vec![ids[3]]));
+    driver.shortcut("Delete");
+    assert!(!driver.shows("Remove 1 Tracks?"));
+    assert_eq!(queued_ids(&driver), [ids[0], ids[1], ids[2]]);
+    driver.shortcut("<Control>z");
+    assert_eq!(queued_ids(&driver), ids);
+
+    // Bulk removal (>= 2) asks confirmation, Cancel preserves queue, confirm is undoable.
+    driver.send(Message::SetSelection(vec![ids[0], ids[1], ids[2]]));
+    driver.shortcut("Delete");
+    assert!(driver.shows("Remove 3 Tracks?"));
+    assert_eq!(queued_ids(&driver), ids);
+    driver.press("Cancel");
+    assert!(!driver.shows("Remove 3 Tracks?"));
+    assert_eq!(queued_ids(&driver), ids);
+
+    driver.shortcut("Delete");
+    driver.press("Remove");
+    assert_eq!(queued_ids(&driver), [ids[3]]);
+    driver.shortcut("<Control>z");
+    assert_eq!(queued_ids(&driver), ids);
+}
+
+#[test]
+fn hidden_playlist_exits_selecting_and_ignores_playlist_editing_shortcuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = docked_playlist(dir.path(), 3);
+
+    driver.press("Select Tracks");
+    driver.send(Message::ToggleTrackSelected(ids[0]));
+    assert!(driver.with(|p| p.selecting));
+    assert_eq!(selected(&driver), [ids[0]]);
+
+    // Hiding the playlist clears selecting mode and selection.
+    driver.shortcut("F8");
+    assert!(!driver.with(|p| p.playlist_visible));
+    assert!(!driver.with(|p| p.selecting));
+    assert_eq!(selected(&driver), [] as [u64; 0]);
+
+    // Selection and Delete shortcuts do not mutate a hidden playlist.
+    driver.shortcut("Down");
+    assert_eq!(selected(&driver), [] as [u64; 0]);
+    driver.send(Message::SetSelection(vec![ids[0]]));
+    driver.shortcut("Delete");
+    assert_eq!(queued_ids(&driver), ids);
 }

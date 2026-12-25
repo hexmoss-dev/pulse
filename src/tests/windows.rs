@@ -1,4 +1,4 @@
-use meridian_toolkit::{DragData, DropData, DropEvent, DropPhase};
+use meridian_toolkit::{DragData, DropData, DropEvent, DropPhase, WindowGeometry, WindowState};
 
 use super::{docked_playlist, new_driver, new_driver_sized, queued_ids, write_wav};
 use crate::{
@@ -209,9 +209,12 @@ fn header_dragged_off_detaches_and_dropped_back_on_the_main_window_attaches() {
 
     let over = ui::dropped_on_player(carried_playlist(DropPhase::Over), true)
         .expect("main window takes the detached header");
-    assert!(matches!(over, Message::DropHover(true)));
+    assert!(matches!(
+        over,
+        Message::DropHover(DropState::HoveringPlayer)
+    ));
     driver.send(over);
-    assert_eq!(driver.with(|p| p.drop_state), DropState::Hovering);
+    assert_eq!(driver.with(|p| p.drop_state), DropState::HoveringPlayer);
 
     let attach = ui::dropped_on_player(dropped(), true).expect("drop attaches");
     assert!(matches!(attach, Message::AttachDropped));
@@ -330,7 +333,171 @@ fn files_dropped_on_either_window_follow_open_mode() {
 
     driver.send(Message::SetOpenMode(OpenMode::Replace));
     driver.drop_files("Playlist", &[&a]);
+    driver.run_until("replace confirm shown", |d| d.shows("Replace Playlist?"));
+    assert_eq!(queued_ids(&driver).len(), 3);
+    driver.press("Cancel");
+    assert_eq!(queued_ids(&driver).len(), 3);
+
+    driver.drop_files("Playlist", &[&a]);
+    driver.run_until("replace confirm shown again", |d| {
+        d.shows("Replace Playlist?")
+    });
+    driver.press("Replace");
     driver.run_until("replaced from the playlist window", |d| {
         queued_ids(d).len() == 1
     });
+}
+
+#[test]
+fn detached_playlist_shows_drop_halo_on_file_hover() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _ids) = docked_playlist(dir.path(), 2);
+    driver.press("Detach Playlist");
+    let over = ui::dropped_on_playlist(DropEvent::new(DragData::Files, DropPhase::Over))
+        .expect("detached playlist accepts file hover");
+    assert!(matches!(
+        over,
+        Message::DropHover(DropState::HoveringPlaylist)
+    ));
+    driver.send(over);
+    assert_eq!(driver.with(|p| p.drop_state), DropState::HoveringPlaylist);
+    let left = ui::dropped_on_playlist(DropEvent::new(DragData::Files, DropPhase::Left))
+        .expect("detached playlist clears hover on leave");
+    driver.send(left);
+    assert_eq!(driver.with(|p| p.drop_state), DropState::Idle);
+}
+
+#[test]
+fn narrow_window_show_and_hide_playlist_expands_and_restores_stacked_compact_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-narrow.wav", 2);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 640.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("stacked compact height reached", |d| {
+        d.with(|p| p.queue.len() == 1) && (window_height(d) - compact_height(d)).abs() <= 1.0
+    });
+    let stacked_compact = compact_height(&driver);
+
+    driver.shortcut("F8");
+    driver.settle();
+    assert!(driver.with(Pulse::playlist_docked));
+    assert!(
+        window_height(&driver) > stacked_compact + 100.0,
+        "narrow Show Playlist must expand above compact height ({stacked_compact}), got {}",
+        window_height(&driver)
+    );
+
+    driver.shortcut("F8");
+    driver.settle();
+    assert!((window_height(&driver) - stacked_compact).abs() <= 1.0);
+}
+
+#[test]
+fn maximized_and_tiled_windows_omit_max_height_and_preserve_expanded_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _ids) = docked_playlist(dir.path(), 3);
+    driver.resize(480.0, 780.0);
+    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+
+    // Maximized window ignores compact max_height and keeps expanded_height untouched.
+    let maximized = WindowState::default().maximized(true);
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(1262.0, 782.0).state(maximized),
+    ));
+    assert!(driver.with(|p| p.window_constrained));
+    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+    driver.shortcut("F8");
+    assert!(!driver.with(Pulse::playlist_docked));
+    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+
+    // Unmaximizing while playlist is hidden snaps back to compact height at the restored width.
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(480.0, 780.0).state(WindowState::default()),
+    ));
+    assert!(!driver.with(|p| p.window_constrained));
+    let (width, height) = driver.window_size().expect("main window open");
+    assert!(
+        (width - 480.0).abs() <= 1.0,
+        "expected width 480, got {width}"
+    );
+    assert!((height - compact_height(&driver)).abs() <= 1.0);
+
+    // Tiled window also suppresses compact max_height and preserves expanded_height.
+    driver.shortcut("F8");
+    let tiled = WindowState::default().tiled(true);
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(640.0, 780.0).state(tiled),
+    ));
+    assert!(driver.with(|p| p.window_constrained));
+    driver.shortcut("F8");
+    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+}
+
+#[test]
+fn docked_startup_with_stale_compact_initial_height_expands_to_saved_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-saved.wav", 2);
+    let state_file = dir.path().join("state.json");
+    queue::save_state(
+        &state_file,
+        &queue::PersistedState {
+            paths: vec![track],
+            current: Some(0),
+            playlist_visible: true,
+            playlist_detached: false,
+            expanded_height: Some(680),
+            ..queue::PersistedState::default()
+        },
+    );
+    let mut driver = new_driver_sized(dir.path(), 480.0, 300.0);
+    driver.settle();
+    driver.send(Message::WindowChanged(WindowGeometry::new(480.0, 300.0)));
+    driver.settle();
+    assert_eq!(driver.with(|p| p.expanded_height), Some(680));
+    assert!(
+        (window_height(&driver) - 680.0).abs() <= 1.0,
+        "docked startup should rescue stale compact height to 680, got {}",
+        window_height(&driver)
+    );
+}
+
+#[test]
+fn unmaximizing_after_showing_playlist_while_maximized_expands_from_compact_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-unmax.wav", 2);
+    let mut driver = new_driver_sized(dir.path(), 480.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("compact deck laid out", |d| {
+        d.with(|p| p.queue.len() == 1) && (window_height(d) - compact_height(d)).abs() <= 1.0
+    });
+    let compact = compact_height(&driver);
+
+    let maximized = WindowState::default().maximized(true);
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(1262.0, 782.0).state(maximized),
+    ));
+    assert!(driver.with(|p| p.window_constrained));
+
+    driver.shortcut("F8");
+    assert!(driver.with(Pulse::playlist_docked));
+
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(480.0, compact).state(WindowState::default()),
+    ));
+    driver.settle();
+    let (width, height) = driver.window_size().expect("main window open");
+    assert!(
+        (width - 480.0).abs() <= 1.0,
+        "expected width 480, got {width}"
+    );
+    assert!(
+        (height - 720.0).abs() <= 1.0,
+        "unmaximizing docked playlist from compact floating height should expand to 720, got {height}"
+    );
 }
