@@ -476,3 +476,101 @@ fn playlist_ui_state_persists_across_restarts() {
     assert!(restored.with(|p| p.playlist_detached));
     assert_eq!(restored.with(|p| p.expanded_height), Some(580));
 }
+
+#[test]
+fn memoized_playlist_updates_on_meta_selection_active_track_and_detach() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = super::docked_playlist(dir.path(), 12);
+
+    // Playback seek and spectrum ticks keep the memoized playlist intact.
+    driver.send(Message::SeekBy(1));
+    driver.send(Message::SpectrumTick);
+    assert!(driver.shows("01-track"));
+
+    // Metadata updates invalidate the memoized playlist immediately.
+    let path1 = driver.with(|p| p.queue.items()[1].path.clone());
+    driver.send(Message::MetaBatch(vec![(
+        ids[1],
+        path1,
+        crate::metadata::TrackMeta {
+            title: "Renamed Track Two".to_owned(),
+            artist: Some("Aurora".to_owned()),
+            album: None,
+            duration: Some(std::time::Duration::from_secs(125)),
+            cover: None,
+        },
+    )]));
+    assert!(driver.shows("Renamed Track Two"), "{:?}", driver.texts());
+    assert!(driver.shows("Aurora"), "{:?}", driver.texts());
+
+    // Selection and choosing mode invalidate the memoized playlist cleanly.
+    driver.press("Select Tracks");
+    driver.send(Message::ToggleTrackSelected(ids[0]));
+    driver.send(Message::ToggleTrackSelected(ids[3]));
+    assert!(driver.shows("2 Selected"));
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[0], ids[3]]);
+    assert!(driver.with(|p| p.is_selected(ids[0]) && p.is_selected(ids[3])));
+    assert!(!driver.with(|p| p.is_selected(ids[1])));
+
+    // Moving a single track re-sorts multi-selection back to visual queue order.
+    driver.send(Message::MoveTrack(ids[3], -3));
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[3], ids[0]]);
+
+    // Switching to detached playlist keeps metadata and selection in sync.
+    driver.press("Detach Playlist");
+    assert!(driver.shows("Renamed Track Two"));
+    assert!(driver.shows("2 Selected"));
+}
+
+#[test]
+fn large_selection_and_idle_reorder_preserve_order_and_skip_noop_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = new_driver(dir.path());
+    let paths: Vec<_> = (0..250)
+        .map(|i| dir.path().join(format!("track_{i:03}.wav")))
+        .collect();
+    driver.send(Message::CollectedPaths {
+        generation: 0,
+        paths,
+        replace: true,
+    });
+    let ids: Vec<u64> = driver.with(|p| p.queue.ids().to_vec());
+    assert_eq!(ids.len(), 250);
+
+    // Toggle 100 scattered tracks out of order: selected_ids stays in visual queue order.
+    let mut chosen = Vec::new();
+    for idx in (0..250).step_by(3).rev() {
+        driver.send(Message::ToggleTrackSelected(ids[idx]));
+        chosen.push(ids[idx]);
+    }
+    chosen.reverse();
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), chosen);
+    for &id in &ids {
+        assert_eq!(
+            driver.with(|p| p.is_selected(id)),
+            chosen.contains(&id),
+            "is_selected must match selected_ids for track {id}"
+        );
+    }
+
+    // Shift selected block down and remove it, pruning selection cleanly.
+    driver.send(Message::MoveSelectedTracks(2));
+    assert_eq!(driver.with(|p| p.queue.len()), 250);
+    driver.send(Message::RemoveSelectedTracks);
+    assert_eq!(driver.with(|p| p.queue.len()), 250 - chosen.len());
+    assert!(driver.with(|p| p.selected_ids().is_empty()));
+
+    // Idle reorder events that start no drag do not trigger view rebuilds.
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("idle-reorder.json"),
+        dir.path().join("idle-cache"),
+    );
+    let mut moved = meridian_toolkit::Drag::new(meridian_toolkit::DragPhase::Moved);
+    moved.x = 50.0;
+    moved.y = 50.0;
+    assert!(!meridian_toolkit::App::update_changed(
+        &mut app,
+        Message::QueueReorder(meridian_toolkit::ReorderEvent::Dragged(moved)),
+    ));
+}

@@ -1,6 +1,8 @@
 //! The playlist: its panel docked under the deck, the detached window's
 //! content, the rows both share, and the actions on chosen rows.
 
+use std::{collections::HashSet, rc::Rc};
+
 use meridian_toolkit::{paint, prelude::*, style};
 
 use super::{dropped_on_playlist, format_duration};
@@ -14,6 +16,35 @@ const LIST_SIDES: f32 = 12.0;
 /// Room under the last row while choosing rows: the action pill is 60 px
 /// tall and floats 30 px over the window's bottom.
 const PILL_CLEARANCE: f32 = 102.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TrackListKey {
+    queue_rev: u64,
+    selection_rev: u64,
+    selecting: bool,
+    drag_slot: Option<(u64, Option<usize>, usize)>,
+}
+
+#[derive(Clone)]
+struct TrackListMemo {
+    key: TrackListKey,
+    items: Rc<Vec<QueueItem>>,
+    current_id: Option<u64>,
+    selected: Rc<HashSet<u64>>,
+    reorder: Rc<Reorder<u64>>,
+}
+
+impl PartialEq for TrackListMemo {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+/// Cached memo key and shared snapshots for the playlist rows so playback
+/// ticks, waveform scrubbing, and same-slot drag moves skip rebuilding rows.
+pub struct TrackListCache {
+    memo: TrackListMemo,
+}
 
 /// The key of a track's row, for revealing it in the list.
 pub fn track_row_key(id: u64) -> (&'static str, u64) {
@@ -111,8 +142,64 @@ fn clear_button(pulse: &Pulse) -> Button<Message> {
         .on_press(Message::ClearQueue)
 }
 
+fn drag_slot_key(reorder: &Reorder<u64>) -> Option<(u64, Option<usize>, usize)> {
+    reorder.dragging().map(|&id| {
+        let slot = match reorder.target() {
+            Some(ReorderTarget::Slot { group: 0, index }) => Some(*index),
+            _ => None,
+        };
+        (id, slot, reorder.dragging_items().len())
+    })
+}
+
+fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
+    let key = TrackListKey {
+        queue_rev: pulse.queue.revision(),
+        selection_rev: pulse.selection_rev,
+        selecting: pulse.selecting,
+        drag_slot: drag_slot_key(&pulse.reorder),
+    };
+    let mut slot = pulse.track_list_cache.borrow_mut();
+    if let Some(cached) = slot.as_ref()
+        && cached.memo.key == key
+    {
+        return cached.memo.clone();
+    }
+    let items = match slot.as_ref() {
+        Some(cached) if cached.memo.key.queue_rev == key.queue_rev => Rc::clone(&cached.memo.items),
+        _ => Rc::new(pulse.queue.items().to_vec()),
+    };
+    let selected = match slot.as_ref() {
+        Some(cached) if cached.memo.key.selection_rev == key.selection_rev => {
+            Rc::clone(&cached.memo.selected)
+        }
+        _ => Rc::new(pulse.selected_set.clone()),
+    };
+    let reorder = match slot.as_ref() {
+        Some(cached) if cached.memo.key.drag_slot == key.drag_slot => {
+            Rc::clone(&cached.memo.reorder)
+        }
+        _ => Rc::new(pulse.reorder.clone()),
+    };
+    let built = TrackListMemo {
+        key,
+        items,
+        current_id: pulse.queue.current().map(|item| item.id),
+        selected,
+        reorder,
+    };
+    *slot = Some(TrackListCache {
+        memo: built.clone(),
+    });
+    built
+}
+
 fn track_list(pulse: &Pulse) -> View<Message> {
-    if pulse.queue.is_empty() {
+    memo(track_list_memo(pulse), build_track_list).expand()
+}
+
+fn build_track_list(data: &TrackListMemo) -> View<Message> {
+    if data.items.is_empty() {
         return label(tr!("queue-empty-description"))
             .opacity(style::DIM)
             .wrap()
@@ -122,25 +209,35 @@ fn track_list(pulse: &Pulse) -> View<Message> {
             .expand()
             .into();
     }
-    let total = pulse.queue.len();
-    let current = pulse.queue.current().map(|item| item.id);
-    let rows: Vec<(u64, View<Message>)> = pulse
-        .queue
-        .items()
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let active = current == Some(item.id);
-            (item.id, track_row(pulse, item, index, total, active))
-        })
-        .collect();
-    let card = pulse
+    let total = data.items.len();
+    let current = data.current_id;
+    let selecting = data.key.selecting;
+    let unknown_artist = tr!("unknown-artist");
+    let track_actions = tr!("action-track-actions");
+    let rows = data.items.iter().enumerate().map(|(index, item)| {
+        let active = current == Some(item.id);
+        let selected = data.selected.contains(&item.id);
+        (
+            item.id,
+            track_row(
+                item,
+                index,
+                total,
+                active,
+                selected,
+                selecting,
+                &unknown_artist,
+                &track_actions,
+            ),
+        )
+    });
+    let card = data
         .reorder
         .card(0, rows, Message::QueueReorder)
         .align(Align::Fill, Align::Start);
     #[cfg(test)]
     let card = card.on_placed(|at| Message::TestPlaced("playlist", at));
-    let bottom = if pulse.selecting {
+    let bottom = if selecting {
         PILL_CLEARANCE
     } else {
         LIST_SIDES
@@ -170,15 +267,21 @@ pub fn pressed_with(id: u64, keys: Modifiers) -> Message {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row builder takes hoisted localized strings and per-row state directly"
+)]
 fn track_row(
-    pulse: &Pulse,
     item: &QueueItem,
     index: usize,
     total: usize,
     active: bool,
+    selected: bool,
+    selecting: bool,
+    unknown_artist: &str,
+    track_actions: &str,
 ) -> View<Message> {
     let id = item.id;
-    let selected = pulse.is_selected(id);
     let title = label(item.title.clone())
         .ellipsize()
         .align(Align::Start, Align::Center);
@@ -187,7 +290,7 @@ fn track_row(
     } else {
         title
     };
-    let artist = item.artist.clone().unwrap_or_else(|| tr!("unknown-artist"));
+    let artist = item.artist.as_deref().unwrap_or(unknown_artist).to_owned();
     let duration = item.duration.map(|duration| {
         label(format_duration(duration))
             .font(Font::SMALL.tabular())
@@ -215,24 +318,29 @@ fn track_row(
     .cursor(Cursor::Pointer);
     // Choosing rows, a press of any kind chooses; otherwise a click selects,
     // a double click plays, and a tap plays at once.
-    let area = if pulse.selecting {
+    let area = if selecting {
         area.on_press(Message::ToggleTrackSelected(id))
     } else {
         area.on_press_with(move |keys| pressed_with(id, keys))
             .on_double_click(Message::SelectTrack(id))
             .on_touch_press(Message::SelectTrack(id))
     };
-    let check = pulse.selecting.then(|| {
+    let check = selecting.then(|| {
         check(selected)
             .align(Align::Center, Align::Center)
             .on_press(Message::ToggleTrackSelected(id))
     });
-    let row_view = row![..check, drag_handle(), area, row_actions(id, index, total),]
-        .spacing(8.0)
-        .align(Align::Fill, Align::Center)
-        .padding(Insets::xy(LIST_SIDES, 4.0))
-        .min_size(0.0, row_height())
-        .key(track_row_key(id));
+    let row_view = row![
+        ..check,
+        drag_handle(),
+        area,
+        row_actions(id, index, total, track_actions),
+    ]
+    .spacing(8.0)
+    .align(Align::Fill, Align::Center)
+    .padding(Insets::xy(LIST_SIDES, 4.0))
+    .min_size(0.0, row_height())
+    .key(track_row_key(id));
     if selected {
         row_view
             .background(paint::ACCENT.opacity(SELECTED_TINT))
@@ -244,8 +352,8 @@ fn track_row(
     }
 }
 
-fn row_actions(id: u64, index: usize, total: usize) -> View<Message> {
-    icon_button("view-more-symbolic", tr!("action-track-actions"))
+fn row_actions(id: u64, index: usize, total: usize, track_actions: &str) -> View<Message> {
+    icon_button("view-more-symbolic", track_actions)
         .flat()
         .popover_on_press_lazy(
             Side::Bottom,
@@ -270,17 +378,24 @@ fn row_actions(id: u64, index: usize, total: usize) -> View<Message> {
 /// The rows lifted off the list while they are dragged into place.
 pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
     pulse.reorder.lifted(|id| {
+        let Some(index) = pulse.queue.index_of(*id) else {
+            return empty();
+        };
         let total = pulse.queue.len();
         let current = pulse.queue.current().map(|item| item.id);
-        pulse
-            .queue
-            .items()
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.id == *id)
-            .map_or_else(empty, |(index, item)| {
-                track_row(pulse, item, index, total, current == Some(*id))
-            })
+        let item = &pulse.queue.items()[index];
+        let unknown_artist = tr!("unknown-artist");
+        let track_actions = tr!("action-track-actions");
+        track_row(
+            item,
+            index,
+            total,
+            current == Some(*id),
+            pulse.is_selected(*id),
+            pulse.selecting,
+            &unknown_artist,
+            &track_actions,
+        )
     })
 }
 
