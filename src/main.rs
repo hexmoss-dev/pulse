@@ -49,9 +49,9 @@ pub(crate) const SPECTRUM_TICK: Duration = Duration::from_millis(25);
 pub(crate) const SEEK_SECONDS: i64 = 5;
 pub(crate) const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 pub(crate) const VOLUME_STEP: f32 = 0.05;
-/// Width of a new main window, and its height while the playlist is docked.
-pub(crate) const DEFAULT_WINDOW_SIZE: (u32, u32) = (480, 720);
-/// Narrowest main window: the transport row and the stacked volume slider fit.
+/// Fixed width of the main window, and its fixed height while the playlist is docked.
+pub(crate) const DEFAULT_WINDOW_SIZE: (u32, u32) = (360, 720);
+/// Narrowest window width: the transport row and the stacked volume slider fit.
 pub(crate) const MIN_WINDOW_WIDTH: u32 = 360;
 pub(crate) const META_BATCH_SIZE: usize = 16;
 /// Larger batch size once the first visible screenful of tracks has metadata.
@@ -77,14 +77,16 @@ fn main() -> ExitCode {
     let initial_config = config::load(&settings);
     let state_file = default_state_file();
     let initial_state = queue::load_state(&state_file);
-    // A docked playlist opens at its remembered height; the deck alone opens
+    // A docked playlist opens at the fixed docked height; the deck alone opens
     // at the height it takes.
-    let initial_height = initial_state
+    let initial_height = if initial_state
         .as_ref()
-        .filter(|saved| saved.playlist_visible && !saved.playlist_detached)
-        .map_or(0, |saved| {
-            saved.expanded_height.unwrap_or(DEFAULT_WINDOW_SIZE.1)
-        });
+        .is_some_and(|saved| saved.playlist_visible && !saved.playlist_detached)
+    {
+        DEFAULT_WINDOW_SIZE.1
+    } else {
+        0
+    };
 
     let translators = tr!("translator-credits");
     let translators = if translators == "translator-credits" {
@@ -105,7 +107,8 @@ fn main() -> ExitCode {
     Program::new(ID)
         .name(tr!("app-title"))
         .size(DEFAULT_WINDOW_SIZE.0, initial_height)
-        .min_size(MIN_WINDOW_WIDTH, 0)
+        .min_size(MIN_WINDOW_WIDTH, initial_height)
+        .max_size(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
         .about(about)
         .keep_in_background(initial_config.keep_in_background)
         .on_arguments_in(cli::parse_arguments)
@@ -544,7 +547,10 @@ impl Pulse {
         self.muted = saved.muted;
         self.playlist_visible = saved.playlist_visible;
         self.playlist_detached = saved.playlist_detached;
-        self.expanded_height = saved.expanded_height.filter(|&height| height > 0);
+        self.expanded_height = saved
+            .expanded_height
+            .filter(|&height| height > 0)
+            .map(|height| height.min(DEFAULT_WINDOW_SIZE.1));
         self.engine.set_volume(self.volume);
         self.engine.set_muted(self.muted);
         self.queue.restore_unchecked(&saved);
@@ -797,7 +803,7 @@ impl Pulse {
                 true
             }
             Message::SetExpandedHeight(height) => {
-                let next = (height > 0).then_some(height);
+                let next = (height > 0).then_some(height.min(DEFAULT_WINDOW_SIZE.1));
                 if self.expanded_height == next {
                     return false;
                 }

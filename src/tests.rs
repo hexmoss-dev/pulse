@@ -34,13 +34,13 @@ fn queued_ids(driver: &AppDriver<Pulse>) -> Vec<u64> {
     driver.with(|p| p.queue.items().iter().map(|item| item.id).collect())
 }
 
-/// Opens `count` one-second tracks in a 480 px wide window and shows the
+/// Opens `count` one-second tracks in a 360 px wide window and shows the
 /// docked playlist.
 fn docked_playlist(dir: &Path, count: usize) -> (AppDriver<Pulse>, Vec<u64>) {
     let tracks: Vec<_> = (1..=count)
         .map(|i| write_wav(dir, &format!("{i:02}-track.wav"), 1))
         .collect();
-    let mut driver = new_driver_sized(dir, 480.0, 720.0);
+    let mut driver = new_driver_sized(dir, 360.0, 720.0);
     driver.send(Message::OpenPaths {
         paths: tracks,
         replace: true,
@@ -509,7 +509,7 @@ fn spectrum_resumes_after_window_unsuspends_even_when_body_runs_first() {
 
     let hidden = WindowState::default().suspended(true);
     driver.send(Message::WindowChanged(
-        WindowGeometry::new(480.0, 320.0).state(hidden),
+        WindowGeometry::new(360.0, 320.0).state(hidden),
     ));
     assert!(driver.with(|p| p.spectrum_timer.is_none()));
 
@@ -517,7 +517,7 @@ fn spectrum_resumes_after_window_unsuspends_even_when_body_runs_first() {
     driver.settle();
     let visible = WindowState::default().suspended(false);
     driver.send(Message::WindowChanged(
-        WindowGeometry::new(480.0, 320.0).state(visible),
+        WindowGeometry::new(360.0, 320.0).state(visible),
     ));
     assert!(
         driver.with(|p| p.spectrum_timer.is_some()),

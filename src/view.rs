@@ -154,7 +154,6 @@ impl App for Pulse {
             |track| tr!("window-title", title = track.title.clone()),
         );
         let docked = self.playlist_docked();
-        let compact = self.compact_height();
         let mut over: Vec<View<Message>> = Vec::new();
         if docked {
             over.extend(ui::lifted_row(self));
@@ -172,8 +171,10 @@ impl App for Pulse {
         {
             over.push(dialog);
         }
-        // The deck always shows whole; without the docked playlist below it,
-        // a floating window is no taller than the deck either.
+        let (min_width, min_height) = self.main_window_min_size();
+        let (max_width, max_height) = self.main_window_max_size();
+        // Matching min and max locks the main window's size in both compact and
+        // docked floating modes so edge resize and maximizing stay disabled.
         let body = Body::page(self.main_page(cx))
             .window_title(window_title)
             .menu(self.menu())
@@ -181,11 +182,8 @@ impl App for Pulse {
             .over(over)
             .on_window_change(Message::WindowChanged)
             .on_close(Message::CloseRequested)
-            .window_min_size(MIN_WINDOW_WIDTH, compact.unwrap_or(0))
-            .when_some(
-                compact.filter(|_| !docked && !self.window_constrained),
-                |body, height| body.window_max_size(0, height),
-            );
+            .window_min_size(min_width, min_height)
+            .window_max_size(max_width, max_height);
         bind_shortcuts(body, self.playlist_visible, self.selecting)
     }
 
