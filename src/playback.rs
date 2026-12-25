@@ -52,7 +52,7 @@ impl Pulse {
                 .filter(tr!("filter-audio"), ["audio/*"])
         };
         self.choosing = Some(self.sender.spawn(async move {
-            let result = files::open(asked).await.map_err(|err| err.to_string());
+            let result = files::open(asked).await;
             Message::Chosen { replace, result }
         }));
     }

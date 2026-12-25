@@ -536,3 +536,21 @@ fn background_state_saver_flushes_immediately_on_sync_and_on_drop() {
     assert!((flushed_on_drop.volume - 0.77).abs() < 1e-4);
     assert!(!flushed_on_drop.muted);
 }
+
+#[test]
+fn check_readable_file_reports_io_and_non_regular_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = dir.path().join("track.flac");
+    fs::write(&track, b"").unwrap();
+    assert!(check_readable_file(&track).is_ok());
+
+    let missing = dir.path().join("missing.flac");
+    assert!(matches!(
+        check_readable_file(&missing),
+        Err(TrackFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound
+    ));
+
+    let err = check_readable_file(dir.path()).expect_err("directory is not a regular file");
+    assert!(matches!(err, TrackFileError::NotRegularFile));
+    assert_eq!(err.to_string(), "not a regular file");
+}

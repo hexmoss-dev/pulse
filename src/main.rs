@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 
-use meridian_toolkit::{prelude::*, settings::Settings};
+use meridian_toolkit::{PortalError, prelude::*, settings::Settings};
 
 use crate::{
     config::{Config, OpenMode},
@@ -171,7 +171,7 @@ pub enum Message {
     },
     Chosen {
         replace: bool,
-        result: Result<Vec<PathBuf>, String>,
+        result: Result<Vec<PathBuf>, PortalError>,
     },
     MetaBatch(Vec<(u64, PathBuf, TrackMeta)>),
     WaveformReady {
@@ -663,7 +663,8 @@ impl Pulse {
                     Ok(_) => return false,
                     Err(error) => {
                         self.undo_toast = None;
-                        self.sender.toast(tr!("toast-cannot-choose", error = error));
+                        self.sender
+                            .toast(tr!("toast-cannot-choose", error = error.to_string()));
                     }
                 }
             }
