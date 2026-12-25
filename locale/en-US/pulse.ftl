@@ -15,12 +15,15 @@ action-open-folder = Open Folder…
 action-add-files = Add Files…
 action-add-folder = Add Folder…
 action-clear-playlist = Clear Playlist
+action-clear = Clear
+action-replace = Replace
 action-show-playlist = Show Playlist
 action-hide-playlist = Hide Playlist
 action-detach-playlist = Detach Playlist
 action-attach-playlist = Attach Playlist
 action-select-tracks = Select Tracks
 action-done = Done
+action-cancel = Cancel
 action-preferences = Preferences
 action-track-actions = Track Actions
 action-play = Play
@@ -95,3 +98,15 @@ toast-no-audio-found = No supported audio files found
 toast-cannot-open = Cannot play “{ $name }”: { $error }
 toast-cannot-choose = Cannot open file chooser: { $error }
 toast-playlist-cleared = Playlist cleared
+toast-playlist-replaced = Playlist replaced
+
+confirm-clear-playlist-title = Clear Playlist?
+confirm-clear-playlist-body =
+    { $count ->
+        [one] Remove 1 track from the playlist? Playback will stop. You can undo this before quitting.
+       *[other] Remove { $count } tracks from the playlist? Playback will stop. You can undo this before quitting.
+    }
+confirm-remove-tracks-title = Remove { $count } Tracks?
+confirm-remove-tracks-body = Remove { $count } selected tracks from the playlist? You can undo this before quitting.
+confirm-replace-playlist-title = Replace Playlist?
+confirm-replace-playlist-body = Replace the { $count } tracks in the playlist? You can undo this before quitting.

@@ -65,7 +65,10 @@ fn open_mode_controls_bare_external_drops_and_mpris_while_cli_flags_override() {
     driver.run_until("folder appended", |d| d.with(|p| p.queue.len() == 3));
     assert_eq!(driver.with(|p| p.queue.items()[2].path.clone()), c);
 
-    driver.send(Message::DropFiles(vec![d.clone()]));
+    driver.send(Message::DropFiles {
+        paths: vec![d.clone()],
+        from_playlist: false,
+    });
     driver.run_until("dropped file appended", |d| d.with(|p| p.queue.len() == 4));
 
     let uri = meridian_desktop::exec::uri_of_path(&a);
@@ -74,7 +77,7 @@ fn open_mode_controls_bare_external_drops_and_mpris_while_cli_flags_override() {
         d.with(|p| p.queue.len() == 5)
     });
 
-    // Explicit --replace overrides open_mode = append.
+    // Explicit --replace overrides open_mode = append and shows undoable replaced toast.
     driver.send(Message::OpenExternal {
         paths: vec![d.clone()],
         mode: Some(OpenMode::Replace),
@@ -82,10 +85,14 @@ fn open_mode_controls_bare_external_drops_and_mpris_while_cli_flags_override() {
     driver.run_until("replace override", |drv| {
         drv.with(|p| p.queue.len() == 1 && p.queue.items()[0].path == d)
     });
+    assert!(driver.shows("Playlist replaced"));
 
-    // Dropping with open_mode = replace replaces the queue.
+    // Dropping on a 1-track queue with open_mode = replace replaces directly without modal.
     driver.send(Message::SetOpenMode(OpenMode::Replace));
-    driver.send(Message::DropFiles(vec![folder]));
+    driver.send(Message::DropFiles {
+        paths: vec![folder],
+        from_playlist: false,
+    });
     driver.run_until("drop replaced with folder", |d| {
         d.with(|p| p.queue.len() == 1 && p.queue.items()[0].path == c)
     });
@@ -168,11 +175,16 @@ fn stop_after_current_stops_without_advancing_and_resets_on_stop_or_clear() {
     driver.send(Message::Stop);
     assert!(!driver.with(|p| p.stop_after_current));
 
-    // ClearQueue resets stop_after_current.
+    // ClearQueue (confirmed) resets stop_after_current.
     driver.send(Message::Play);
     driver.send(Message::ToggleStopAfterCurrent);
     assert!(driver.with(|p| p.stop_after_current));
     driver.send(Message::ClearQueue);
+    driver.send(Message::ConfirmPending);
+    assert!(!driver.with(|p| p.stop_after_current));
+
+    // ToggleStopAfterCurrent on an empty queue is a no-op.
+    driver.send(Message::ToggleStopAfterCurrent);
     assert!(!driver.with(|p| p.stop_after_current));
 
     // RepeatMode::One is also stopped cleanly when stop_after_current is armed.
@@ -244,8 +256,9 @@ fn undo_preserves_playing_audio_when_present_and_stops_when_absent() {
     assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
     assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
 
-    // ClearQueue -> undo restores queue in Stopped state and is never persisted across restart.
+    // ClearQueue (confirmed) -> undo restores queue in Stopped state and is never persisted across restart.
     driver.send(Message::ClearQueue);
+    driver.send(Message::ConfirmPending);
     assert!(driver.with(|p| p.queue.is_empty()));
     assert!(driver.with(Pulse::can_undo));
     driver.send(Message::Undo);
@@ -357,12 +370,13 @@ fn active_drag_cancels_on_clear_or_replace_and_multi_select_edits_queue() {
     let shifted: Vec<u64> = driver.with(|p| p.queue.items().iter().map(|item| item.id).collect());
     assert_eq!(shifted, [ids[1], ids[2], ids[0], ids[3]]);
 
-    // Starting a drag then clearing cancels the active drag cleanly.
+    // Starting a drag then clearing (confirmed) cancels the active drag cleanly.
     driver.pointer_move(handle_x, row0_y);
     driver.pointer_down(handle_x, row0_y);
     driver.pointer_move(handle_x, row0_y + 12.0);
     assert!(driver.with(|p| p.reorder.dragging().is_some()));
     driver.send(Message::ClearQueue);
+    driver.send(Message::ConfirmPending);
     assert!(driver.with(|p| p.reorder.dragging().is_none()));
     assert!(driver.with(|p| p.selected_ids.is_empty()));
     driver.pointer_up();
@@ -383,10 +397,13 @@ fn active_drag_cancels_on_clear_or_replace_and_multi_select_edits_queue() {
     });
     driver.pointer_up();
 
-    // Undo back to 4 tracks and verify SelectTrackRange + RemoveSelectedTracks.
+    // Undo back to 4 tracks and verify SelectTrackRange + RemoveSelectedTracks (confirmed).
     driver.send(Message::Undo);
     driver.send(Message::SelectTrackRange(ids[1]));
     driver.send(Message::RemoveSelectedTracks);
+    if driver.with(|p| p.pending_confirm.is_some()) {
+        driver.send(Message::ConfirmPending);
+    }
     assert!(driver.with(|p| p.queue.len() < 4));
 }
 
@@ -450,6 +467,16 @@ fn global_shortcuts_events_update_state_and_drive_playback() {
         portal_version: 1,
         shortcuts: Vec::new(),
     }));
+    assert!(!driver.with(Pulse::can_configure_global_shortcuts));
+
+    // Declined keeps ConfigureShortcuts disabled because no shortcuts are registered in Settings.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
+        portal_version: 2,
+    }));
+    assert_eq!(
+        driver.with(|p| p.global_shortcuts_state.status),
+        GlobalShortcutsStatus::Declined
+    );
     assert!(!driver.with(Pulse::can_configure_global_shortcuts));
 
     // Unavailable reports Unavailable cleanly.
@@ -533,6 +560,7 @@ fn large_selection_and_idle_reorder_preserve_order_and_skip_noop_rebuilds() {
         generation: 0,
         paths,
         replace: true,
+        origin: crate::OpenOrigin::External,
     });
     let ids: Vec<u64> = driver.with(|p| p.queue.ids().to_vec());
     assert_eq!(ids.len(), 250);
@@ -553,10 +581,12 @@ fn large_selection_and_idle_reorder_preserve_order_and_skip_noop_rebuilds() {
         );
     }
 
-    // Shift selected block down and remove it, pruning selection cleanly.
+    // Shift selected block down and remove it (confirmed), pruning selection cleanly.
     driver.send(Message::MoveSelectedTracks(2));
     assert_eq!(driver.with(|p| p.queue.len()), 250);
     driver.send(Message::RemoveSelectedTracks);
+    assert!(driver.with(|p| p.pending_confirm.is_some()));
+    driver.send(Message::ConfirmPending);
     assert_eq!(driver.with(|p| p.queue.len()), 250 - chosen.len());
     assert!(driver.with(|p| p.selected_ids().is_empty()));
 

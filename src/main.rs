@@ -58,6 +58,12 @@ pub(crate) const META_BATCH_SIZE: usize = 16;
 pub(crate) const META_BULK_BATCH_SIZE: usize = 64;
 
 fn main() -> ExitCode {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(output) = cli::early_exit(&cli_args) {
+        print!("{output}");
+        return ExitCode::SUCCESS;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::builder()
@@ -114,6 +120,26 @@ fn main() -> ExitCode {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenOrigin {
+    External,
+    MainWindow,
+    PlaylistWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingConfirm {
+    ClearQueue,
+    RemoveTracks(Vec<u64>),
+    ReplaceQueue(Vec<PathBuf>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UndoToastKind {
+    Cleared,
+    Replaced,
+}
+
 #[derive(Clone)]
 pub enum Message {
     OpenExternal {
@@ -128,6 +154,11 @@ pub enum Message {
         generation: u64,
         paths: Vec<PathBuf>,
         replace: bool,
+        origin: OpenOrigin,
+    },
+    PruneUnavailableRestored {
+        generation: u64,
+        missing_ids: Vec<u64>,
     },
     ChooseFiles {
         replace: bool,
@@ -144,13 +175,15 @@ pub enum Message {
         path: PathBuf,
         waveform: Option<Waveform>,
     },
-    DropHover(bool),
-    DropFiles(Vec<PathBuf>),
+    DropHover(DropState),
+    DropFiles {
+        paths: Vec<PathBuf>,
+        from_playlist: bool,
+    },
     Engine(EngineEvent),
     Mpris(MprisCommand),
     GlobalShortcuts(GlobalShortcutsEvent),
     ConfigureGlobalShortcuts,
-    ConfigureGlobalShortcutsFor(String),
     SetOpenMode(OpenMode),
     SetKeepInBackground(bool),
     ConfigChanged(Config),
@@ -159,7 +192,6 @@ pub enum Message {
     Pause,
     Stop,
     ToggleStopAfterCurrent,
-    SetStopAfterCurrent(bool),
     Next,
     Previous,
     SelectTrack(u64),
@@ -168,7 +200,6 @@ pub enum Message {
     ToggleSelecting,
     SetSelecting(bool),
     RemoveTrack(u64),
-    RemoveTracks(Vec<u64>),
     RemoveSelectedTracks,
     MoveTrack(u64, isize),
     MoveSelectedTracks(isize),
@@ -179,7 +210,9 @@ pub enum Message {
     SelectAllTracks,
     ClearSelection,
     ClearQueue,
-    DismissClearedToast,
+    ConfirmPending,
+    DismissConfirm,
+    DismissUndoToast,
     Undo,
     ToggleShuffle,
     CycleRepeat,
@@ -248,8 +281,10 @@ pub struct Pulse {
     pub(crate) playlist_visible: bool,
     pub(crate) playlist_detached: bool,
     pub(crate) expanded_height: Option<u32>,
-    pub(crate) cleared_toast: Option<u64>,
-    pub(crate) cleared_toast_gen: u64,
+    pub(crate) undo_toast: Option<(u64, UndoToastKind)>,
+    pub(crate) undo_toast_gen: u64,
+    pub(crate) pending_confirm: Option<PendingConfirm>,
+    pub(crate) confirm_in_playlist_window: bool,
     pub(crate) preferences_open: bool,
     pub(crate) quitting: bool,
     pub(crate) volume: f32,
@@ -257,6 +292,7 @@ pub struct Pulse {
     pub(crate) muted: bool,
     pub(crate) drop_state: DropState,
     pub(crate) window_size: Option<(f32, f32)>,
+    pub(crate) window_constrained: bool,
     pub(crate) deck_height: Option<f32>,
     pub(crate) toolbar_height: Cell<f32>,
     pub(crate) status: PlaybackStatus,
@@ -264,7 +300,7 @@ pub struct Pulse {
     pub(crate) displayed_second: u64,
     pub(crate) prev_restart_ready: bool,
     pub(crate) last_position: Duration,
-    pub(crate) suspended: Cell<bool>,
+    pub(crate) suspended: bool,
     #[cfg(test)]
     pub(crate) test_places: HashMap<&'static str, Placed>,
 }
@@ -394,8 +430,10 @@ impl Pulse {
             playlist_visible: false,
             playlist_detached: false,
             expanded_height: None,
-            cleared_toast: None,
-            cleared_toast_gen: 0,
+            undo_toast: None,
+            undo_toast_gen: 0,
+            pending_confirm: None,
+            confirm_in_playlist_window: false,
             preferences_open: false,
             quitting: false,
             volume: 1.0,
@@ -403,6 +441,7 @@ impl Pulse {
             muted: false,
             drop_state: DropState::Idle,
             window_size: None,
+            window_constrained: false,
             deck_height: None,
             toolbar_height: Cell::new(meridian_toolkit::toolbar_height(1.0)),
             status: PlaybackStatus::Stopped,
@@ -410,7 +449,7 @@ impl Pulse {
             displayed_second: 0,
             prev_restart_ready: false,
             last_position: Duration::ZERO,
-            suspended: Cell::new(false),
+            suspended: false,
             #[cfg(test)]
             test_places: HashMap::new(),
         };
@@ -508,7 +547,7 @@ impl Pulse {
         self.expanded_height = saved.expanded_height.filter(|&height| height > 0);
         self.engine.set_volume(self.volume);
         self.engine.set_muted(self.muted);
-        self.queue.restore(&saved);
+        self.queue.restore_unchecked(&saved);
         if self.queue.is_empty() {
             return;
         }
@@ -519,9 +558,16 @@ impl Pulse {
             .map(|item| (item.id, item.path.clone()))
             .collect();
         let priority_id = self.queue.current().map(|item| item.id);
-        self.spawn_meta_batch(ids, priority_id);
+        self.spawn_meta_batch(ids.clone(), priority_id);
+        let generation = self.open_generation;
+        self.sender
+            .spawn_blocking(move || Message::PruneUnavailableRestored {
+                generation,
+                missing_ids: Queue::find_unavailable_ids(&ids),
+            })
+            .detach();
         let resume = Duration::from_millis(saved.position_ms);
-        self.load_current(resume, false);
+        self.load_current_with_persist(resume, false, false);
     }
 
     fn persisted_snapshot(&self) -> PersistedState {
@@ -571,23 +617,28 @@ impl Pulse {
             Message::SpectrumTick => return self.step_spectrum(),
             Message::OpenExternal { paths, mode } => {
                 let replace = mode.unwrap_or(self.config.open_mode).replaces();
-                self.open_paths(paths, replace);
+                self.open_paths(paths, replace, OpenOrigin::External);
                 return false;
             }
             Message::OpenPaths { paths, replace } => {
-                self.open_paths(paths, replace);
+                self.open_paths(paths, replace, OpenOrigin::External);
                 return false;
             }
             Message::CollectedPaths {
                 generation,
                 paths,
                 replace,
+                origin,
             } => {
                 if generation != self.open_generation {
                     return false;
                 }
-                self.add_collected(paths, replace);
+                self.add_collected(paths, replace, origin);
             }
+            Message::PruneUnavailableRestored {
+                generation,
+                missing_ids,
+            } => return self.prune_unavailable_restored(generation, &missing_ids),
             Message::ChooseFiles { replace } => {
                 self.open_chooser(false, replace);
                 return false;
@@ -600,12 +651,12 @@ impl Pulse {
                 self.choosing = None;
                 match result {
                     Ok(paths) if !paths.is_empty() => {
-                        self.open_paths(paths, replace);
+                        self.open_paths(paths, replace, OpenOrigin::MainWindow);
                         return false;
                     }
                     Ok(_) => return false,
                     Err(error) => {
-                        self.cleared_toast = None;
+                        self.undo_toast = None;
                         self.sender.toast(tr!("toast-cannot-choose", error = error));
                     }
                 }
@@ -614,23 +665,26 @@ impl Pulse {
             Message::WaveformReady { path, waveform } => {
                 return self.apply_waveform_ready(path, waveform);
             }
-            Message::DropHover(hovered) => {
-                let next = if hovered {
-                    DropState::Hovering
-                } else {
-                    DropState::Idle
-                };
+            Message::DropHover(next) => {
                 if self.drop_state == next {
                     return false;
                 }
                 self.drop_state = next;
             }
-            Message::DropFiles(paths) => {
-                let had_hover = self.drop_state == DropState::Hovering;
+            Message::DropFiles {
+                paths,
+                from_playlist,
+            } => {
+                let had_hover = self.drop_state != DropState::Idle;
                 self.drop_state = DropState::Idle;
                 if !paths.is_empty() {
                     let replace = self.config.open_mode.replaces();
-                    self.open_paths(paths, replace);
+                    let origin = if from_playlist {
+                        OpenOrigin::PlaylistWindow
+                    } else {
+                        OpenOrigin::MainWindow
+                    };
+                    self.open_paths(paths, replace, origin);
                 }
                 return had_hover;
             }
@@ -639,10 +693,6 @@ impl Pulse {
             Message::GlobalShortcuts(event) => return self.apply_global_shortcuts_event(event),
             Message::ConfigureGlobalShortcuts => {
                 self.configure_global_shortcuts(String::new());
-                return false;
-            }
-            Message::ConfigureGlobalShortcutsFor(parent) => {
-                self.configure_global_shortcuts(parent);
                 return false;
             }
             Message::SetOpenMode(mode) => return self.set_open_mode(mode),
@@ -660,13 +710,10 @@ impl Pulse {
             Message::Pause => self.set_playing(false),
             Message::Stop => self.stop_playback(),
             Message::ToggleStopAfterCurrent => {
-                self.stop_after_current = !self.stop_after_current;
-            }
-            Message::SetStopAfterCurrent(armed) => {
-                if self.stop_after_current == armed {
+                if self.queue.is_empty() {
                     return false;
                 }
-                self.stop_after_current = armed;
+                self.stop_after_current = !self.stop_after_current;
             }
             Message::Next => self.go_next(false),
             Message::Previous => self.go_previous(),
@@ -708,11 +755,7 @@ impl Pulse {
             Message::ToggleSelecting => return self.set_selecting(!self.selecting),
             Message::SetSelecting(selecting) => return self.set_selecting(selecting),
             Message::RemoveTrack(id) => return self.remove_tracks(&[id]),
-            Message::RemoveTracks(ids) => return self.remove_tracks(&ids),
-            Message::RemoveSelectedTracks => {
-                let ids = self.selected_ids.clone();
-                return self.remove_tracks(&ids);
-            }
+            Message::RemoveSelectedTracks => return self.request_remove_selected_tracks(),
             Message::MoveTrack(id, delta) => return self.move_track_by(id, delta),
             Message::MoveSelectedTracks(delta) => return self.move_selected_tracks(delta),
             Message::QueueReorder(event) => return self.apply_reorder(&event),
@@ -721,8 +764,10 @@ impl Pulse {
             Message::SelectTrackRange(id) => return self.select_track_range(id),
             Message::SelectAllTracks => return self.select_all_tracks(),
             Message::ClearSelection => return self.clear_selection(),
-            Message::ClearQueue => return self.clear_queue(),
-            Message::DismissClearedToast => return self.cleared_toast.take().is_some(),
+            Message::ClearQueue => return self.request_clear_queue(),
+            Message::ConfirmPending => return self.confirm_pending(),
+            Message::DismissConfirm => return self.dismiss_confirm(),
+            Message::DismissUndoToast => return self.undo_toast.take().is_some(),
             Message::Undo => return self.undo_queue(),
             other => return self.apply_window_message(other),
         }

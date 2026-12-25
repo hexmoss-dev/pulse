@@ -5,7 +5,7 @@ use std::{collections::HashSet, rc::Rc};
 
 use meridian_toolkit::{paint, prelude::*, style};
 
-use super::{dropped_on_playlist, format_duration};
+use super::{drop_halo, dropped_on_playlist, format_duration};
 use crate::{Message, Pulse, queue::QueueItem, tr};
 
 /// What the playlist's header carries in a drag, taken by Pulse's own windows alone.
@@ -80,8 +80,8 @@ pub fn docked_panel(pulse: &Pulse) -> View<Message> {
     .expand_width();
     let header = row![
         heading,
-        select_toggle(pulse),
-        clear_button(pulse),
+        select_toggle(pulse, true),
+        clear_button(!pulse.queue.is_empty()),
         icon_button("window-new-symbolic", tr!("action-detach-playlist"))
             .flat()
             .on_press(Message::SetPlaylistDetached(true)),
@@ -89,27 +89,42 @@ pub fn docked_panel(pulse: &Pulse) -> View<Message> {
     .spacing(4.0)
     .align(Align::Fill, Align::Center)
     .padding(Insets::xy(LIST_SIDES + 4.0, 8.0))
+    .cursor(Cursor::Grab)
     .draggable_internal(PLAYLIST_DRAG, drag_preview)
     .detaches(Message::DetachCarried);
     col![header, track_list(pulse)].expand().into()
 }
 
+pub fn playlist_window_list(pulse: &Pulse) -> View<Message> {
+    track_list(pulse)
+}
+
 /// The detached window's page: a header dragged onto the main window to dock
 /// the playlist again, over its rows.
-pub fn playlist_window_content(pulse: &Pulse) -> View<Message> {
+pub fn playlist_window_content(
+    queue_len: usize,
+    list: View<Message>,
+    show_drop_halo: bool,
+    cx: &Context,
+) -> View<Message> {
     let header = row![
-        label(tr!("queue-track-count", count = pulse.queue.len()))
+        label(tr!("queue-track-count", count = queue_len))
             .font(Font::SMALL)
             .opacity(style::DIM)
             .expand_width()
             .align(Align::Start, Align::Center),
-        clear_button(pulse),
+        clear_button(queue_len > 0),
     ]
     .spacing(4.0)
     .align(Align::Fill, Align::Center)
     .padding(Insets::xy(LIST_SIDES + 4.0, 4.0))
+    .cursor(Cursor::Grab)
     .draggable_internal(PLAYLIST_DRAG, drag_preview);
-    overlay![col![header, track_list(pulse)].expand()]
+    let mut layers: Vec<View<Message>> = vec![col![header, list].expand().into()];
+    if show_drop_halo {
+        layers.push(drop_halo(cx));
+    }
+    overlay(layers)
         .expand()
         .role(Role::Group)
         .accessible_name(tr!("playlist-heading"))
@@ -127,18 +142,18 @@ fn drag_preview(_: &DragPreview) -> View<Message> {
     )
 }
 
-pub fn select_toggle(pulse: &Pulse) -> Button<Message> {
-    icon_button("selection-mode-symbolic", tr!("action-select-tracks"))
-        .flat()
+pub fn select_toggle(pulse: &Pulse, flat: bool) -> Button<Message> {
+    let button = icon_button("selection-mode-symbolic", tr!("action-select-tracks"))
         .active(pulse.selecting)
         .enabled(!pulse.queue.is_empty())
-        .on_press(Message::ToggleSelecting)
+        .on_press(Message::ToggleSelecting);
+    if flat { button.flat() } else { button }
 }
 
-fn clear_button(pulse: &Pulse) -> Button<Message> {
+fn clear_button(enabled: bool) -> Button<Message> {
     icon_button("edit-clear-all-symbolic", tr!("action-clear-playlist"))
         .flat()
-        .enabled(!pulse.queue.is_empty())
+        .enabled(enabled)
         .on_press(Message::ClearQueue)
 }
 
@@ -226,6 +241,7 @@ fn build_track_list(data: &TrackListMemo) -> View<Message> {
                 active,
                 selected,
                 selecting,
+                true,
                 &unknown_artist,
                 &track_actions,
             ),
@@ -271,6 +287,10 @@ pub fn pressed_with(id: u64, keys: Modifiers) -> Message {
     clippy::too_many_arguments,
     reason = "row builder takes hoisted localized strings and per-row state directly"
 )]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "row builder takes independent per-row display flags"
+)]
 fn track_row(
     item: &QueueItem,
     index: usize,
@@ -278,6 +298,7 @@ fn track_row(
     active: bool,
     selected: bool,
     selecting: bool,
+    show_actions: bool,
     unknown_artist: &str,
     track_actions: &str,
 ) -> View<Message> {
@@ -327,20 +348,17 @@ fn track_row(
     };
     let check = selecting.then(|| {
         check(selected)
+            .accessible_name(item.title.clone())
             .align(Align::Center, Align::Center)
             .on_press(Message::ToggleTrackSelected(id))
     });
-    let row_view = row![
-        ..check,
-        drag_handle(),
-        area,
-        row_actions(id, index, total, track_actions),
-    ]
-    .spacing(8.0)
-    .align(Align::Fill, Align::Center)
-    .padding(Insets::xy(LIST_SIDES, 4.0))
-    .min_size(0.0, row_height())
-    .key(track_row_key(id));
+    let actions = show_actions.then(|| row_actions(id, index, total, track_actions));
+    let row_view = row![..check, drag_handle(), area, ..actions]
+        .spacing(8.0)
+        .align(Align::Fill, Align::Center)
+        .padding(Insets::xy(LIST_SIDES, 4.0))
+        .min_size(0.0, row_height())
+        .key(track_row_key(id));
     if selected {
         row_view
             .background(paint::ACCENT.opacity(SELECTED_TINT))
@@ -355,6 +373,7 @@ fn track_row(
 fn row_actions(id: u64, index: usize, total: usize, track_actions: &str) -> View<Message> {
     icon_button("view-more-symbolic", track_actions)
         .flat()
+        .popover_align(Align::End)
         .popover_on_press_lazy(
             Side::Bottom,
             move || {
@@ -393,6 +412,7 @@ pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
             current == Some(*id),
             pulse.is_selected(*id),
             pulse.selecting,
+            false,
             &unknown_artist,
             &track_actions,
         )

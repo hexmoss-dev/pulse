@@ -135,6 +135,7 @@ fn cover_card(pulse: &Pulse) -> View<Message> {
             .max_height(COVER_SIDE),
         None => icon("audio-x-generic-symbolic", COVER_ICON)
             .opacity(0.45)
+            .hidden_from_access()
             .center()
             .into(),
     };
@@ -236,18 +237,30 @@ fn waveform_seek_bar(all_segments: &[Segment], progress: f32, duration: Duration
     .accessible_progress(f64::from(progress), (0.0, 1.0));
 
     let seekable = !duration.is_zero();
-    let view = layers.focusable(seekable).on_touch(move |touch| {
-        if !seekable {
-            return None;
-        }
-        if matches!(touch.phase, Phase::Canceled) {
-            return Some(Message::CancelScrub);
-        }
-        let width = touch.width.max(1.0);
-        let share = (touch.x / width).clamp(0.0, 1.0);
-        let held = matches!(touch.phase, Phase::Down | Phase::Moved);
-        Some(Message::Scrub(share, held))
-    });
+    let view = layers
+        .focusable(seekable)
+        .on_key(move |keystroke| {
+            if !seekable || !keystroke.pressed {
+                return None;
+            }
+            match keystroke.keysym {
+                Keysym::Home => Some(Message::Scrub(0.0, false)),
+                Keysym::End => Some(Message::Scrub(1.0, false)),
+                _ => None,
+            }
+        })
+        .on_touch(move |touch| {
+            if !seekable {
+                return None;
+            }
+            if matches!(touch.phase, Phase::Canceled) {
+                return Some(Message::CancelScrub);
+            }
+            let width = touch.width.max(1.0);
+            let share = (touch.x / width).clamp(0.0, 1.0);
+            let held = matches!(touch.phase, Phase::Down | Phase::Moved);
+            Some(Message::Scrub(share, held))
+        });
     #[cfg(test)]
     let view = view.on_placed(|at| Message::TestPlaced("waveform", at));
     view.into()

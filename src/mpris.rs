@@ -325,8 +325,8 @@ impl RootIface {
 
     #[zbus(property)]
     #[expect(clippy::unused_self, reason = "zbus::interface requires &self")]
-    fn identity(&self) -> &'static str {
-        "Pulse"
+    fn identity(&self) -> String {
+        crate::tr!("app-title")
     }
 
     #[zbus(property)]

@@ -14,7 +14,8 @@ use std::{
 use meridian_toolkit::files;
 
 use crate::{
-    META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message, Pulse, RESTART_THRESHOLD, SPECTRUM_TICK,
+    META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message, OpenOrigin, Pulse, RESTART_THRESHOLD,
+    SPECTRUM_TICK,
     config::{self, Config, OpenMode},
     engine::EngineEvent,
     global_shortcuts::{
@@ -27,7 +28,7 @@ use crate::{
 };
 
 impl Pulse {
-    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, replace: bool) {
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, replace: bool, origin: OpenOrigin) {
         if replace {
             self.open_generation = self.open_generation.wrapping_add(1);
         }
@@ -37,6 +38,7 @@ impl Pulse {
                 generation,
                 paths: library::collect_audio_paths(&paths),
                 replace,
+                origin,
             })
             .detach();
     }
@@ -56,6 +58,15 @@ impl Pulse {
     }
 
     pub(crate) fn load_current(&mut self, start_position: Duration, autoplay: bool) {
+        self.load_current_with_persist(start_position, autoplay, true);
+    }
+
+    pub(crate) fn load_current_with_persist(
+        &mut self,
+        start_position: Duration,
+        autoplay: bool,
+        persist: bool,
+    ) {
         let Some(track) = self.queue.current().cloned() else {
             self.stop_playback();
             return;
@@ -74,7 +85,9 @@ impl Pulse {
         self.ensure_waveform(track.path);
         self.update_spectrum_driver();
         self.sync_mpris();
-        self.persist_state();
+        if persist {
+            self.persist_state();
+        }
     }
 
     /// Stops playback cleanly and disarms `stop_after_current` so manual Stop,
@@ -200,7 +213,7 @@ impl Pulse {
     }
 
     pub(crate) fn update_spectrum_driver(&mut self) {
-        if self.suspended.get() {
+        if self.suspended {
             self.park_spectrum_immediately();
             return;
         }
@@ -223,7 +236,7 @@ impl Pulse {
     }
 
     pub(crate) fn step_spectrum(&mut self) -> bool {
-        if self.suspended.get() {
+        if self.suspended {
             self.park_spectrum_immediately();
             return false;
         }
@@ -265,6 +278,9 @@ impl Pulse {
         let mut current_touched = false;
         let mut any_changed = false;
         for (id, path, meta) in batch {
+            if self.queue.index_of(id).is_none() {
+                continue;
+            }
             let meta_changed =
                 self.queue
                     .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
@@ -328,6 +344,7 @@ impl Pulse {
                 }
                 self.status = PlaybackStatus::Paused;
                 self.update_spectrum_driver();
+                self.undo_toast = None;
                 let name = self
                     .queue
                     .current()
@@ -368,7 +385,11 @@ impl Pulse {
                 if !self.config.keep_in_background {
                     self.sender.raise();
                 }
-                self.open_paths(vec![path], self.config.open_mode.replaces());
+                self.open_paths(
+                    vec![path],
+                    self.config.open_mode.replaces(),
+                    OpenOrigin::External,
+                );
                 return false;
             }
             MprisCommand::Raise => {
@@ -405,7 +426,7 @@ impl Pulse {
                 self.global_shortcuts_state = GlobalShortcutsState {
                     status: GlobalShortcutsStatus::Declined,
                     portal_version,
-                    can_configure_shortcuts: portal_version >= 2,
+                    can_configure_shortcuts: false,
                     shortcuts: Vec::new(),
                 };
                 true
@@ -476,7 +497,7 @@ impl Pulse {
             return;
         }
         if self.status == PlaybackStatus::Stopped && play {
-            self.load_current(Duration::ZERO, true);
+            self.load_current(self.last_position, true);
             return;
         }
         self.status = if play {

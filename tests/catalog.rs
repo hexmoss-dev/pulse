@@ -155,6 +155,12 @@ fn assert_plurals_for(lang: &str) {
                 tr!(@ catalog, "queue-track-count", count = 2_usize),
                 "2 tracks"
             );
+            assert!(
+                tr!(@ catalog, "confirm-clear-playlist-body", count = 1_usize).contains("1 track")
+            );
+            assert!(
+                tr!(@ catalog, "confirm-clear-playlist-body", count = 3_usize).contains("3 tracks")
+            );
         }
         "ru" => {
             assert_eq!(
@@ -173,6 +179,14 @@ fn assert_plurals_for(lang: &str) {
                 tr!(@ catalog, "queue-track-count", count = 22_usize),
                 "22 трека"
             );
+            assert_eq!(
+                tr!(@ catalog, "confirm-remove-tracks-title", count = 2_usize),
+                "Убрать 2 трека?"
+            );
+            assert_eq!(
+                tr!(@ catalog, "confirm-remove-tracks-title", count = 5_usize),
+                "Убрать 5 треков?"
+            );
         }
         "uk" => {
             assert_eq!(
@@ -190,6 +204,14 @@ fn assert_plurals_for(lang: &str) {
             assert_eq!(
                 tr!(@ catalog, "queue-track-count", count = 22_usize),
                 "22 треки"
+            );
+            assert_eq!(
+                tr!(@ catalog, "confirm-remove-tracks-title", count = 2_usize),
+                "Прибрати 2 треки?"
+            );
+            assert_eq!(
+                tr!(@ catalog, "confirm-remove-tracks-title", count = 5_usize),
+                "Прибрати 5 треків?"
             );
         }
         other => panic!("unexpected locale {other}"),

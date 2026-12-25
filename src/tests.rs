@@ -186,6 +186,8 @@ fn queue_panel_supports_reordering_removing_and_clearing() {
     assert_eq!(driver.with(|p| p.queue.len()), 1);
 
     driver.press("Clear Playlist");
+    assert!(driver.shows("Clear Playlist?"));
+    driver.press("Clear");
     assert!(driver.with(|p| p.queue.is_empty()));
     assert!(driver.shows("No Audio Queued"));
 }
@@ -264,6 +266,7 @@ fn spectrum_tick_updates_levels_in_place_without_rebuilding_body() {
         generation: app.open_generation,
         paths: vec![track],
         replace: true,
+        origin: crate::OpenOrigin::External,
     });
     app.engine.push_test_pcm(&tone, 48_000);
     assert!(!meridian_toolkit::App::update_changed(
@@ -342,16 +345,19 @@ fn drop_hover_and_mpris_position_update_cleanly() {
     // Drop hover toggles once and clears on drop.
     assert!(meridian_toolkit::App::update_changed(
         &mut app,
-        Message::DropHover(true)
+        Message::DropHover(crate::DropState::HoveringPlayer)
     ));
-    assert_eq!(app.drop_state, crate::DropState::Hovering);
+    assert_eq!(app.drop_state, crate::DropState::HoveringPlayer);
     assert!(!meridian_toolkit::App::update_changed(
         &mut app,
-        Message::DropHover(true)
+        Message::DropHover(crate::DropState::HoveringPlayer)
     ));
     assert!(meridian_toolkit::App::update_changed(
         &mut app,
-        Message::DropFiles(vec![track.clone()])
+        Message::DropFiles {
+            paths: vec![track.clone()],
+            from_playlist: false,
+        }
     ));
     assert_eq!(app.drop_state, crate::DropState::Idle);
 
@@ -360,6 +366,7 @@ fn drop_hover_and_mpris_position_update_cleanly() {
         generation: app.open_generation,
         paths: vec![track],
         replace: true,
+        origin: crate::OpenOrigin::External,
     });
     app.seek_to(Duration::from_secs(3));
     assert_eq!(app.mpris.position_us(), 3_000_000);
@@ -379,6 +386,7 @@ fn scrub_nan_does_not_panic_and_zero_duration_forward_seek_does_not_rewind() {
         generation: app.open_generation,
         paths: vec![track],
         replace: true,
+        origin: crate::OpenOrigin::External,
     });
     app.last_position = Duration::from_secs(12);
     app.status = crate::mpris::PlaybackStatus::Paused;
@@ -435,6 +443,7 @@ fn cancel_scrub_and_stale_open_batches_are_ignored() {
         generation: app.open_generation,
         paths: vec![first],
         replace: true,
+        origin: crate::OpenOrigin::External,
     });
     app.apply(Message::WaveformReady {
         path: app.queue.current().unwrap().path.clone(),
@@ -460,6 +469,7 @@ fn cancel_scrub_and_stale_open_batches_are_ignored() {
         generation: app.open_generation.wrapping_sub(1),
         paths: vec![stale],
         replace: true,
+        origin: crate::OpenOrigin::External,
     }));
     assert_eq!(app.queue.len(), 1);
 }
@@ -484,4 +494,134 @@ fn mpris_raise_command_requests_window_activation() {
     ));
     driver.settle();
     assert_eq!(driver.raised_count(), 2);
+}
+
+#[test]
+fn spectrum_resumes_after_window_unsuspends_even_when_body_runs_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "resume-spec.wav", 2);
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track playing", |d| d.with(Pulse::is_playing));
+
+    let hidden = WindowState::default().suspended(true);
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(480.0, 320.0).state(hidden),
+    ));
+    assert!(driver.with(|p| p.spectrum_timer.is_none()));
+
+    // Render body while visible (driver context suspended == false) before WindowChanged arrives.
+    driver.settle();
+    let visible = WindowState::default().suspended(false);
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(480.0, 320.0).state(visible),
+    ));
+    assert!(
+        driver.with(|p| p.spectrum_timer.is_some()),
+        "spectrum timer must restart when window unsuspends"
+    );
+}
+
+#[test]
+fn play_after_seek_while_stopped_preserves_seek_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "seek-stopped.wav", 4);
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("waveform ready", |d| {
+        d.with(|p| p.current_waveform_bins().is_some())
+    });
+
+    driver.send(Message::Stop);
+    assert_eq!(
+        driver.with(|p| p.status),
+        crate::mpris::PlaybackStatus::Stopped
+    );
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(driver.with(|p| p.last_position), Duration::from_secs(2));
+
+    driver.press("Play");
+    assert!(driver.with(Pulse::is_playing));
+    assert_eq!(driver.with(|p| p.last_position), Duration::from_secs(2));
+}
+
+#[test]
+fn async_restore_prunes_unavailable_files_while_preserving_current_and_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "a.wav", 4);
+    let b = write_wav(dir.path(), "b.wav", 4);
+    let missing = dir.path().join("gone.wav");
+    let state_file = dir.path().join("state.json");
+    let immediate_state_file = dir.path().join("state-immediate.json");
+    let persisted = crate::queue::PersistedState {
+        paths: vec![missing, a.clone(), b.clone()],
+        current: Some(1),
+        position_ms: 1500,
+        ..crate::queue::PersistedState::default()
+    };
+    crate::queue::save_state(&state_file, &persisted);
+    crate::queue::save_state(&immediate_state_file, &persisted);
+
+    let mut driver = new_driver(dir.path());
+    // Queue populates immediately in memory before any background prune message runs.
+    let immediate = Pulse::new_for_test(
+        driver.sender(),
+        immediate_state_file,
+        dir.path().join("cache-immediate"),
+    );
+    assert_eq!(immediate.queue.len(), 3);
+    assert_eq!(
+        immediate.queue.current().map(|item| item.path.clone()),
+        Some(a.clone())
+    );
+    // Background task prunes the missing file while keeping current track and resume position.
+    driver.run_until("missing track pruned off-thread", |d| {
+        d.with(|p| p.queue.len() == 2)
+    });
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.path.clone())),
+        Some(a)
+    );
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        Duration::from_millis(1500)
+    );
+}
+
+#[test]
+fn stale_meta_batch_does_not_leak_covers() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "a.wav", 1);
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![track.clone()],
+        replace: true,
+    });
+    driver.run_until("queued", |d| d.with(|p| p.queue.len() == 1));
+    let removed_id = driver.with(|p| p.queue.items()[0].id);
+    driver.send(Message::RemoveTrack(removed_id));
+    assert!(driver.with(|p| p.queue.is_empty()));
+
+    driver.send(Message::MetaBatch(vec![(
+        removed_id,
+        track,
+        crate::metadata::TrackMeta {
+            title: "Ghost".to_owned(),
+            artist: None,
+            album: None,
+            duration: None,
+            cover: Some(crate::metadata::CoverArt {
+                bytes: std::sync::Arc::from([1_u8, 2, 3, 4]),
+                content_hash: 42,
+                cached_path: None,
+            }),
+        },
+    )]));
+    assert!(driver.with(|p| p.covers.is_empty() && p.cover_blobs.is_empty()));
 }

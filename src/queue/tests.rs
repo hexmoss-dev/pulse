@@ -235,7 +235,14 @@ fn persistence_roundtrips_existing_files_and_filters_missing_ones() {
     assert_eq!(loaded, saved);
 
     let mut restored = Queue::new();
-    restored.restore(&loaded);
+    restored.restore_unchecked(&loaded);
+    let pairs: Vec<(u64, PathBuf)> = restored
+        .items()
+        .iter()
+        .map(|item| (item.id, item.path.clone()))
+        .collect();
+    let missing = Queue::find_unavailable_ids(&pairs);
+    restored.remove_ids(&missing);
     assert_eq!(restored.len(), 2);
     assert_eq!(restored.current().map(|item| item.path.clone()), Some(b));
     assert!(restored.shuffle());
@@ -319,9 +326,15 @@ fn restore_warns_for_each_missing_or_unreadable_file_and_remaps_current() {
         ..PersistedState::default()
     };
     let mut queue = Queue::new();
-    tracing::subscriber::with_default(subscriber, || {
-        queue.restore(&saved);
-    });
+    queue.restore_unchecked(&saved);
+    let pairs: Vec<(u64, PathBuf)> = queue
+        .items()
+        .iter()
+        .map(|item| (item.id, item.path.clone()))
+        .collect();
+    let missing_ids =
+        tracing::subscriber::with_default(subscriber, || Queue::find_unavailable_ids(&pairs));
+    queue.remove_ids(&missing_ids);
 
     assert_eq!(queue.len(), 2);
     assert_eq!(queue.items()[0].path, a);

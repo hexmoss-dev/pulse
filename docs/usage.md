@@ -7,10 +7,12 @@
     pulse ~/Music/Album                  # open a folder of tracks as Default Action says
     pulse --replace track.flac           # replace the playlist, whatever Default Action says
     pulse --append ~/Music/Album         # add to the playlist, whatever Default Action says
+    pulse --help                         # print command-line usage and exit
+    pulse --version                      # print the Pulse version and exit
 
 Files and folders given on the command line, opened from other apps, or dropped on either Pulse window replace the playlist or are added to it as the Default Action preference says. `--replace` and `--append` override it for one launch; the last of them given wins. When Pulse is already running, a second launch hands its files to the running window.
 
-The window menu has Open Files and Open Folder (`Ctrl+O`, `Ctrl+Shift+O`), which replace the playlist, and Add Files and Add Folder, which add to it. The `+` button on the toolbar adds files too.
+The window menu has Open Files and Open Folder (`Ctrl+O`, `Ctrl+Shift+O`), which replace the playlist, and Add Files and Add Folder, which add to it. The `+` button on the toolbar adds files too. Replacing a playlist with more than one track from Open Files, Open Folder, or drag and drop asks for confirmation before discarding the current playlist; external `--replace` launches replace immediately and show an undo toast.
 
 Folders are scanned recursively up to 8 levels deep in natural name order (skipping symlink cycles). Supported formats are MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, MP4 audio, Matroska (`.mka`), and WebM audio.
 
@@ -31,7 +33,7 @@ Pressing Previous (`Ctrl+Left`) restarts the current track when playback is more
 
 The playlist button on the toolbar, or `F8`, shows or hides the playlist under the player. Hidden, the window shrinks to the player's height; shown again, it grows back to the height it had with the playlist.
 
-The playlist's header shows how many tracks it holds, and has Select Tracks, Clear Playlist, and Detach Playlist. Each row has a drag handle at its start, its title, artist, and duration, and a Track Actions menu with Move Up, Move Down, and Remove from Playlist. The track playing is highlighted.
+The playlist's header shows how many tracks it holds, and has Select Tracks, Clear Playlist, and Detach Playlist. Clearing the playlist or removing multiple selected tracks asks for confirmation; removing tracks, replacing, or clearing can be undone with `Ctrl+Z` before quitting. Each row has a drag handle at its start, its title, artist, and duration, and a Track Actions menu with Move Up, Move Down, and Remove from Playlist. The track playing is highlighted.
 
 With a mouse or touchpad:
 
@@ -91,7 +93,7 @@ Both windows take these keys.
 | Move the selected tracks up or down | `Alt+Up`, `Alt+Down` |
 | Remove the selected tracks | `Delete` |
 | Clear the playlist | `Ctrl+L` |
-| Undo replacing or clearing the playlist | `Ctrl+Z` |
+| Undo removing tracks, replacing, or clearing the playlist | `Ctrl+Z` |
 | Quit | `Ctrl+Q` |
 
 ## State and cache paths
