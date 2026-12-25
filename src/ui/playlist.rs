@@ -16,6 +16,15 @@ const LIST_SIDES: f32 = 12.0;
 /// Room under the last row while choosing rows: the action pill is 60 px
 /// tall and floats 30 px over the window's bottom.
 const PILL_CLEARANCE: f32 = 102.0;
+/// Trailing space on lifted multi-row previews so durations clear the count badge.
+const BADGE_CLEARANCE: f32 = 32.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowTrailing {
+    Actions,
+    None,
+    BadgeClearance,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TrackListKey {
@@ -241,7 +250,7 @@ fn build_track_list(data: &TrackListMemo) -> View<Message> {
                 active,
                 selected,
                 selecting,
-                true,
+                RowTrailing::Actions,
                 &unknown_artist,
                 &track_actions,
             ),
@@ -287,10 +296,6 @@ pub fn pressed_with(id: u64, keys: Modifiers) -> Message {
     clippy::too_many_arguments,
     reason = "row builder takes hoisted localized strings and per-row state directly"
 )]
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "row builder takes independent per-row display flags"
-)]
 fn track_row(
     item: &QueueItem,
     index: usize,
@@ -298,7 +303,7 @@ fn track_row(
     active: bool,
     selected: bool,
     selecting: bool,
-    show_actions: bool,
+    trailing: RowTrailing,
     unknown_artist: &str,
     track_actions: &str,
 ) -> View<Message> {
@@ -313,9 +318,16 @@ fn track_row(
     };
     let artist = item.artist.as_deref().unwrap_or(unknown_artist).to_owned();
     let duration = item.duration.map(|duration| {
-        label(format_duration(duration))
+        let text = label(format_duration(duration))
             .font(Font::SMALL.tabular())
-            .opacity(style::DIM)
+            .opacity(style::DIM);
+        #[cfg(test)]
+        let text = if trailing == RowTrailing::Actions {
+            text
+        } else {
+            text.on_placed(|at| Message::TestPlaced("lifted-duration", at))
+        };
+        text
     });
     let area = row![
         col![
@@ -352,13 +364,23 @@ fn track_row(
             .align(Align::Center, Align::Center)
             .on_press(Message::ToggleTrackSelected(id))
     });
-    let actions = show_actions.then(|| row_actions(id, index, total, track_actions));
-    let row_view = row![..check, drag_handle(), area, ..actions]
+    let trailing_view = match trailing {
+        RowTrailing::Actions => Some(row_actions(id, index, total, track_actions)),
+        RowTrailing::None => None,
+        RowTrailing::BadgeClearance => Some(empty().min_size(BADGE_CLEARANCE, 0.0)),
+    };
+    let row_view = row![..check, drag_handle(), area, ..trailing_view]
         .spacing(8.0)
         .align(Align::Fill, Align::Center)
         .padding(Insets::xy(LIST_SIDES, 4.0))
         .min_size(0.0, row_height())
         .key(track_row_key(id));
+    #[cfg(test)]
+    let row_view = if trailing == RowTrailing::Actions {
+        row_view
+    } else {
+        row_view.on_placed(|at| Message::TestPlaced("lifted-row", at))
+    };
     if selected {
         row_view
             .background(paint::ACCENT.opacity(SELECTED_TINT))
@@ -405,6 +427,11 @@ pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
         let item = &pulse.queue.items()[index];
         let unknown_artist = tr!("unknown-artist");
         let track_actions = tr!("action-track-actions");
+        let trailing = if pulse.reorder.dragging_items().len() > 1 {
+            RowTrailing::BadgeClearance
+        } else {
+            RowTrailing::None
+        };
         track_row(
             item,
             index,
@@ -412,7 +439,7 @@ pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
             current == Some(*id),
             pulse.is_selected(*id),
             pulse.selecting,
-            false,
+            trailing,
             &unknown_artist,
             &track_actions,
         )

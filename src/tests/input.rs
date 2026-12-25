@@ -357,3 +357,189 @@ fn hidden_playlist_exits_selecting_and_ignores_playlist_editing_shortcuts() {
     driver.shortcut("Delete");
     assert_eq!(queued_ids(&driver), ids);
 }
+
+#[test]
+fn escape_during_drag_keeps_selection_and_leaving_selecting_cancels_drag() {
+    use meridian_toolkit::{Drag, DragPhase, ReorderEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = docked_playlist(dir.path(), 4);
+    driver.press("Select Tracks");
+    driver.send(Message::ToggleTrackSelected(ids[0]));
+    driver.send(Message::ToggleTrackSelected(ids[2]));
+    let rows = PlaylistRows::of(&driver);
+    let handle_x = rows.handle_x(true);
+
+    driver.pointer_move(handle_x, rows.y(0));
+    driver.pointer_down(handle_x, rows.y(0));
+    driver.pointer_move(handle_x, rows.y(0) + 12.0);
+    assert!(driver.with(|p| p.selecting && p.reorder.dragging().is_some()));
+
+    // Escape during an active drag must not exit selecting mode or clear selection.
+    driver.shortcut("Escape");
+    assert!(
+        driver.with(|p| p.selecting),
+        "Escape during active drag exited selecting mode"
+    );
+    assert_eq!(selected(&driver), [ids[0], ids[2]]);
+
+    // Leaving selecting mode explicitly cancels any active reorder drag.
+    driver.send(Message::SetSelecting(false));
+    assert!(!driver.with(|p| p.selecting));
+    assert!(
+        driver.with(|p| p.reorder.dragging().is_none()),
+        "SetSelecting(false) left an active reorder drag behind"
+    );
+    driver.pointer_up();
+
+    // Detached playlist window gates Escape the same way while dragging.
+    driver.press("Detach Playlist");
+    driver.press("Select Tracks");
+    driver.send(Message::ToggleTrackSelected(ids[0]));
+    driver.send(Message::ToggleTrackSelected(ids[2]));
+    let detached_rows = PlaylistRows::of(&driver);
+    let mut drag_begin = Drag::default();
+    drag_begin.phase = DragPhase::Began;
+    drag_begin.x = detached_rows.handle_x(true);
+    drag_begin.y = detached_rows.y(0);
+    driver.send(Message::QueueReorder(ReorderEvent::Dragged(drag_begin)));
+    assert!(driver.with(|p| p.selecting && p.reorder.dragging().is_some()));
+
+    driver.focus("Attach Playlist");
+    driver.shortcut("Escape");
+    assert!(
+        driver.with(|p| p.selecting),
+        "Escape during active drag in detached playlist exited selecting mode"
+    );
+    assert_eq!(selected(&driver), [ids[0], ids[2]]);
+
+    driver.send(Message::SetSelecting(false));
+    assert!(!driver.with(|p| p.selecting));
+    assert!(driver.with(|p| p.reorder.dragging().is_none()));
+}
+
+#[test]
+fn same_slot_reorder_drag_moves_skip_view_rebuild() {
+    use meridian_toolkit::{App, Drag, DragPhase, Placed, ReorderEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let tracks: Vec<_> = (1..=4)
+        .map(|i| super::write_wav(dir.path(), &format!("{i:02}-drag.wav"), 1))
+        .collect();
+    let driver = super::new_driver(dir.path());
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state-drag.json"),
+        dir.path().join("cache-drag"),
+    );
+    app.apply(Message::CollectedPaths {
+        generation: app.open_generation,
+        paths: tracks,
+        replace: true,
+        origin: crate::OpenOrigin::External,
+    });
+    let ids = app.queue.ids().to_vec();
+    let card = Placed {
+        x: 12.0,
+        y: 100.0,
+        width: 336.0,
+        height: 200.0,
+    };
+    let _ = App::update_changed(
+        &mut app,
+        Message::QueueReorder(ReorderEvent::GroupPlaced(0, card)),
+    );
+    for (idx, &id) in ids.iter().enumerate() {
+        let row = Placed {
+            x: 12.0,
+            y: 100.0 + idx as f32 * 50.0,
+            width: 336.0,
+            height: 50.0,
+        };
+        let _ = App::update_changed(
+            &mut app,
+            Message::QueueReorder(ReorderEvent::RowPlaced(id, row)),
+        );
+    }
+
+    let step = |phase, y, dy| {
+        let mut drag = Drag::default();
+        drag.phase = phase;
+        drag.x = 24.0;
+        drag.y = y;
+        drag.dy = dy;
+        Message::QueueReorder(ReorderEvent::Dragged(drag))
+    };
+
+    assert!(
+        App::update_changed(&mut app, step(DragPhase::Began, 125.0, 0.0)),
+        "drag start must rebuild to mount the lifted preview"
+    );
+    assert!(
+        !App::update_changed(&mut app, step(DragPhase::Moved, 133.0, 8.0)),
+        "same-slot pointer motion must not trigger a full view rebuild"
+    );
+    assert!(
+        App::update_changed(&mut app, step(DragPhase::Moved, 230.0, 105.0)),
+        "crossing into a new slot must trigger a view rebuild"
+    );
+    assert!(
+        !App::update_changed(&mut app, step(DragPhase::Moved, 232.0, 107.0)),
+        "motion staying inside the new slot must not trigger a view rebuild"
+    );
+    assert!(
+        App::update_changed(&mut app, step(DragPhase::Ended, 232.0, 107.0)),
+        "drop must rebuild and commit the reordered queue"
+    );
+    assert_eq!(app.queue.ids(), [ids[1], ids[2], ids[0], ids[3]]);
+
+    assert!(App::update_changed(
+        &mut app,
+        step(DragPhase::Began, 125.0, 0.0)
+    ));
+    assert!(
+        App::update_changed(&mut app, step(DragPhase::Refused, 125.0, 0.0)),
+        "canceling a drag must rebuild to clear the lifted preview"
+    );
+    assert!(app.reorder.dragging().is_none());
+}
+
+#[test]
+fn lifted_multi_row_preview_clears_the_count_badge() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = docked_playlist(dir.path(), 4);
+    driver.run_until("track durations loaded", |d| {
+        d.with(|p| p.queue.items().iter().all(|item| item.duration.is_some()))
+    });
+    let rows = PlaylistRows::of(&driver);
+
+    // Single-row drag has no count badge, so duration sits at normal LIST_SIDES padding.
+    let single_x = rows.handle_x(false);
+    driver.pointer_move(single_x, rows.y(0));
+    driver.pointer_down(single_x, rows.y(0));
+    driver.pointer_move(single_x, rows.y(0) + 12.0);
+    assert_eq!(driver.with(|p| p.reorder.dragging_items().len()), 1);
+    let single_row = driver.with(|p| p.test_places["lifted-row"]);
+    let single_dur = driver.with(|p| p.test_places["lifted-duration"]);
+    let single_gap = (single_row.x + single_row.width) - (single_dur.x + single_dur.width);
+    assert!(
+        single_gap <= 16.0,
+        "single-row lifted preview should not reserve badge clearance, got {single_gap}"
+    );
+    driver.pointer_up();
+
+    // Multi-row drag shows a right-aligned count badge (ROW_SIDES 14 px + >=20..34 px pill).
+    driver.send(Message::SetSelection(vec![ids[0], ids[1], ids[2]]));
+    driver.pointer_move(single_x, rows.y(2));
+    driver.pointer_down(single_x, rows.y(2));
+    driver.pointer_move(single_x, rows.y(2) + 12.0);
+    assert_eq!(driver.with(|p| p.reorder.dragging_items().len()), 3);
+    let multi_row = driver.with(|p| p.test_places["lifted-row"]);
+    let multi_dur = driver.with(|p| p.test_places["lifted-duration"]);
+    let multi_gap = (multi_row.x + multi_row.width) - (multi_dur.x + multi_dur.width);
+    assert!(
+        multi_gap >= 48.0,
+        "multi-row lifted duration ({multi_dur:?}) overlaps right-aligned count badge in {multi_row:?}: trailing gap = {multi_gap}"
+    );
+    driver.pointer_up();
+}

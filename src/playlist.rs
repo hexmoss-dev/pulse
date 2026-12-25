@@ -168,7 +168,6 @@ impl Pulse {
     }
 
     pub(crate) fn apply_reorder(&mut self, event: &ReorderEvent<u64>) -> bool {
-        let was_dragging = self.reorder.dragging().is_some();
         let moved = if let Some(drop) =
             self.reorder
                 .update_list_with_selection(event, self.queue.ids(), &self.selected_ids)
@@ -184,7 +183,7 @@ impl Pulse {
         } else {
             false
         };
-        was_dragging || self.reorder.dragging().is_some() || moved
+        self.reorder.needs_rebuild() || moved
     }
 
     pub(crate) fn request_clear_queue(&mut self) -> bool {
@@ -414,6 +413,7 @@ impl Pulse {
         self.selecting = selecting;
         self.selection_rev = self.selection_rev.wrapping_add(1);
         if !selecting {
+            self.reorder.cancel();
             self.clear_selection_state();
         }
         true
