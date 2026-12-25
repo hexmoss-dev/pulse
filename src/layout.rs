@@ -98,6 +98,8 @@ impl Pulse {
         } else {
             self.compact_height().unwrap_or(0)
         };
+        #[cfg(test)]
+        self.test_resize_count.set(self.test_resize_count.get() + 1);
         self.sender.resize(width, height);
     }
 
