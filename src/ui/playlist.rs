@@ -20,6 +20,14 @@ const LIST_SIDES: f32 = 12.0;
 const PILL_CLEARANCE: f32 = 102.0;
 /// Trailing space on lifted multi-row previews so durations clear the count badge.
 const BADGE_CLEARANCE: f32 = 32.0;
+/// Measured two-line track row height at default text scale plus the 1 px card
+/// separator so lazy scroll extents match materialized rows without drift.
+const TRACK_ROW_CONTENT_HEIGHT: f32 = 47.0;
+const TRACK_ROW_SEPARATOR: f32 = 1.0;
+
+fn estimated_track_row_height() -> f32 {
+    row_height().max(TRACK_ROW_CONTENT_HEIGHT) + TRACK_ROW_SEPARATOR
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowTrailing {
@@ -39,7 +47,7 @@ struct TrackListKey {
 }
 
 #[derive(Clone)]
-struct TrackListMemo {
+pub struct TrackListMemo {
     key: TrackListKey,
     items: Rc<Vec<Rc<QueueItem>>>,
     selected: Rc<HashSet<u64>>,
@@ -52,6 +60,30 @@ impl PartialEq for TrackListMemo {
     fn eq(&self, other: &Self) -> bool {
         self.key == other.key
     }
+}
+
+/// Presentation mode for the detached playlist window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistWindowMode {
+    Detached,
+    StandaloneNarrow,
+    StandaloneWide,
+}
+
+/// Parameters for building the detached playlist window body inside its own
+/// window context so full-bleed scroll insets follow toolbar and bottom-pill
+/// measurements dynamically.
+pub struct PlaylistWindowView {
+    pub list: TrackListMemo,
+    pub queue_len: usize,
+    pub top_inset: f32,
+    pub bottom_clearance: f32,
+    pub mode: PlaylistWindowMode,
+    pub selecting: bool,
+    pub selection_title: String,
+    pub current_title: Option<String>,
+    pub show_drop_halo: bool,
+    pub scrolled: bool,
 }
 
 /// Cached memo key and shared snapshots for the playlist rows so playback
@@ -106,36 +138,42 @@ pub fn docked_panel(pulse: &Pulse) -> View<Message> {
     .cursor(Cursor::Grab)
     .draggable_internal(PLAYLIST_DRAG, drag_preview)
     .detaches(Message::DetachCarried);
-    col![header, track_list(pulse)].expand().into()
+    col![header, docked_track_list(pulse)].expand().into()
 }
 
-pub fn playlist_window_list(pulse: &Pulse) -> View<Message> {
-    track_list(pulse)
-}
-
-/// The detached window's page: a header dragged onto the main window to dock
-/// the playlist again, over its rows.
-pub fn playlist_window_content(
-    queue_len: usize,
-    list: View<Message>,
-    show_drop_halo: bool,
-    cx: &Context,
-) -> View<Message> {
-    let header = row![
-        label(tr!("queue-track-count", count = queue_len))
-            .font(Font::SMALL)
-            .opacity(style::DIM)
-            .expand_width()
-            .align(Align::Start, Align::Center),
-        clear_button(queue_len > 0),
-    ]
-    .spacing(4.0)
-    .align(Align::Fill, Align::Center)
-    .padding(Insets::xy(LIST_SIDES + 4.0, 4.0))
-    .cursor(Cursor::Grab)
-    .draggable_internal(PLAYLIST_DRAG, drag_preview);
-    let mut layers: Vec<View<Message>> = vec![col![header, list].expand().into()];
-    if show_drop_halo {
+/// The detached window's page: an opaque pinned header over scrolled rows that
+/// clip below the header while flowing clear of any floating bottom pill.
+pub fn playlist_window_content(spec: PlaylistWindowView, cx: &Context) -> View<Message> {
+    let header = playlist_window_header(&spec);
+    let below: View<Message> = if spec.queue_len == 0 {
+        let bottom_pad = Insets {
+            top: LIST_SIDES,
+            right: LIST_SIDES,
+            bottom: spec.bottom_clearance + LIST_SIDES,
+            left: LIST_SIDES,
+        };
+        empty_playlist_label().margin(bottom_pad).into()
+    } else {
+        let card = memo(spec.list, build_track_card);
+        let scroller = scroll(
+            Axis::Down,
+            card.margin(Insets {
+                top: 0.0,
+                right: LIST_SIDES,
+                bottom: 0.0,
+                left: LIST_SIDES,
+            }),
+        )
+        .scroll_insets(0.0, spec.bottom_clearance + LIST_SIDES)
+        .on_scrolled(|offset| Message::PlaylistWindowScrolled(offset > 0.5))
+        .expand();
+        #[cfg(test)]
+        let scroller = scroller.on_placed(|at| Message::TestPlaced("playlist-scroller", at));
+        scroller.into()
+    };
+    let body: View<Message> = col![header, below].expand().into();
+    let mut layers: Vec<View<Message>> = vec![body];
+    if spec.show_drop_halo {
         layers.push(drop_halo(cx));
     }
     overlay(layers)
@@ -144,6 +182,96 @@ pub fn playlist_window_content(
         .accessible_name(tr!("playlist-heading"))
         .on_drop(dropped_on_playlist)
         .into()
+}
+
+fn playlist_header_lead(spec: &PlaylistWindowView) -> View<Message> {
+    let count_text = tr!("queue-track-count", count = spec.queue_len);
+    let wide = spec.mode == PlaylistWindowMode::StandaloneWide;
+    if wide && spec.selecting {
+        row![
+            label(spec.selection_title.clone())
+                .font(Font::HEADING)
+                .ellipsize()
+                .align(Align::Start, Align::Center),
+            label("·")
+                .font(Font::SMALL)
+                .opacity(style::DIM)
+                .align(Align::Start, Align::Center),
+            label(count_text)
+                .font(Font::SMALL)
+                .opacity(style::DIM)
+                .expand_width()
+                .align(Align::Start, Align::Center),
+        ]
+        .spacing(6.0)
+        .expand_width()
+        .align(Align::Fill, Align::Center)
+        .into()
+    } else if wide && let Some(title) = &spec.current_title {
+        row![
+            label(title.clone())
+                .font(Font::SMALL.weight(Weight::SEMI_BOLD))
+                .ellipsize()
+                .expand_width()
+                .align(Align::Start, Align::Center),
+            label(count_text)
+                .font(Font::SMALL)
+                .opacity(style::DIM)
+                .align(Align::End, Align::Center),
+        ]
+        .spacing(8.0)
+        .expand_width()
+        .align(Align::Fill, Align::Center)
+        .into()
+    } else {
+        label(count_text)
+            .font(Font::SMALL)
+            .opacity(style::DIM)
+            .expand_width()
+            .align(Align::Start, Align::Center)
+            .into()
+    }
+}
+
+fn playlist_window_header(spec: &PlaylistWindowView) -> View<Message> {
+    let header = row![playlist_header_lead(spec), clear_button(spec.queue_len > 0)]
+        .spacing(4.0)
+        .align(Align::Fill, Align::Center)
+        .padding(Insets::xy(LIST_SIDES + 4.0, 4.0));
+    let header_row: View<Message> = if spec.mode == PlaylistWindowMode::Detached {
+        header
+            .cursor(Cursor::Grab)
+            .draggable_internal(PLAYLIST_DRAG, drag_preview)
+            .into()
+    } else {
+        header.into()
+    };
+    let header_row = header_row.margin(Insets {
+        top: spec.top_inset,
+        ..Insets::default()
+    });
+    let mut hairline = empty()
+        .min_size(0.0, 1.0)
+        .hidden_from_access()
+        .key("playlist-header-hairline");
+    if spec.scrolled && spec.queue_len > 0 {
+        hairline = hairline.background(Paint::Foreground(style::LINE));
+    }
+    let band = col![header_row, hairline]
+        .background(paint::WINDOW)
+        .key("playlist-window-header");
+    #[cfg(test)]
+    let band = band.on_placed(|at| Message::TestPlaced("playlist-header", at));
+    band.into()
+}
+
+fn empty_playlist_label() -> Label<Message> {
+    label(tr!("queue-empty-description"))
+        .opacity(style::DIM)
+        .wrap()
+        .centered()
+        .align(Align::Center, Align::Center)
+        .expand()
 }
 
 fn drag_preview(_: &DragPreview) -> View<Message> {
@@ -181,14 +309,14 @@ fn drag_slot_key(reorder: &Reorder<u64>) -> Option<(u64, Option<usize>, usize)> 
     })
 }
 
-fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
+pub fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
     let key = TrackListKey {
         queue_rev: pulse.queue.revision(),
         current_id: pulse.queue.current().map(|item| item.id),
         selection_rev: pulse.selection_rev,
         selecting: pulse.selecting,
         drag_slot: drag_slot_key(&pulse.reorder),
-        row_height_bits: row_height().to_bits(),
+        row_height_bits: estimated_track_row_height().to_bits(),
     };
     let mut slot = pulse.track_list_cache.borrow_mut();
     if let Some(cached) = slot.as_ref()
@@ -226,19 +354,34 @@ fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
     built
 }
 
-fn track_list(pulse: &Pulse) -> View<Message> {
-    memo(track_list_memo(pulse), build_track_list).expand()
+fn docked_track_list(pulse: &Pulse) -> View<Message> {
+    if pulse.queue.is_empty() {
+        return empty_playlist_label()
+            .margin(Insets::all(LIST_SIDES))
+            .into();
+    }
+    let bottom = if pulse.selecting {
+        PILL_CLEARANCE
+    } else {
+        LIST_SIDES
+    };
+    scroll(
+        Axis::Down,
+        memo(track_list_memo(pulse), build_track_card).margin(Insets {
+            top: 0.0,
+            right: LIST_SIDES,
+            bottom,
+            left: LIST_SIDES,
+        }),
+    )
+    .expand()
+    .into()
 }
 
-fn build_track_list(data: &TrackListMemo) -> View<Message> {
+fn build_track_card(data: &TrackListMemo) -> View<Message> {
     if data.items.is_empty() {
-        return label(tr!("queue-empty-description"))
-            .opacity(style::DIM)
-            .wrap()
-            .centered()
-            .align(Align::Center, Align::Center)
+        return empty_playlist_label()
             .margin(Insets::all(LIST_SIDES))
-            .expand()
             .into();
     }
     let items = Rc::clone(&data.items);
@@ -281,22 +424,7 @@ fn build_track_list(data: &TrackListMemo) -> View<Message> {
         .align(Align::Fill, Align::Start);
     #[cfg(test)]
     let card = card.on_placed(|at| Message::TestPlaced("playlist", at));
-    let bottom = if selecting {
-        PILL_CLEARANCE
-    } else {
-        LIST_SIDES
-    };
-    scroll(
-        Axis::Down,
-        card.margin(Insets {
-            top: 0.0,
-            right: LIST_SIDES,
-            bottom,
-            left: LIST_SIDES,
-        }),
-    )
-    .expand()
-    .into()
+    card
 }
 
 /// What a pointer press on a row tells: Ctrl adds or removes it from the

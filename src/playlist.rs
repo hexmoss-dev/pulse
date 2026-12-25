@@ -13,14 +13,14 @@ impl Pulse {
     pub(crate) fn add_collected(&mut self, paths: Vec<PathBuf>, replace: bool, origin: OpenOrigin) {
         self.undo_toast = None;
         if paths.is_empty() {
-            self.sender.toast(tr!("toast-no-audio-found"));
+            self.show_toast(tr!("toast-no-audio-found"));
             return;
         }
         let interactive = origin != OpenOrigin::External;
         if replace && interactive && self.queue.len() > 1 {
             self.pending_confirm = Some(PendingConfirm::ReplaceQueue(paths));
-            self.confirm_in_playlist_window =
-                origin == OpenOrigin::PlaylistWindow && self.playlist_window_open();
+            self.confirm_in_playlist_window = self.playlist_window_open()
+                && (origin == OpenOrigin::PlaylistWindow || !self.main_window_shown());
             return;
         }
         self.apply_collected(paths, replace, !interactive);
@@ -35,7 +35,7 @@ impl Pulse {
         self.pending_confirm = None;
         self.undo_toast = None;
         if paths.is_empty() {
-            self.sender.toast(tr!("toast-no-audio-found"));
+            self.show_toast(tr!("toast-no-audio-found"));
             return;
         }
         let was_empty = self.queue.is_empty();
@@ -226,6 +226,7 @@ impl Pulse {
         self.clear_selection_state();
         self.cancel_meta_reads();
         self.queue.clear();
+        self.playlist_window_scrolled = false;
         self.retain_cached_for_queue();
         self.stop_playback();
         self.show_undo_toast(UndoToastKind::Cleared);

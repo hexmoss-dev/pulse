@@ -250,9 +250,15 @@ fn ctrl_q_in_the_playlist_window_and_closing_the_main_window_quit_and_save_state
     assert_eq!(saved.paths.len(), 2);
     assert!(saved.playlist_visible && saved.playlist_detached);
 
-    // Closing the main window closes the detached one with it.
+    // Closing the main window promotes the detached playlist into standalone mode;
+    // closing that remaining playlist window then saves state and quits.
     let mut driver = new_driver(dir.path());
     assert_eq!(driver.window_count(), 2);
+    driver.shortcut("<Control>w");
+    assert!(!driver.quit_requested());
+    assert_eq!(driver.window_count(), 1);
+    assert!(driver.with(Pulse::playlist_standalone));
+
     driver.shortcut("<Control>w");
     assert!(driver.quit_requested());
     assert_eq!(driver.window_count(), 0);

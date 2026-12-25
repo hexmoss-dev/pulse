@@ -31,7 +31,12 @@ use std::{
     time::Duration,
 };
 
-use meridian_toolkit::{PortalError, prelude::*, settings::Settings};
+use meridian_toolkit::{
+    PortalError,
+    prelude::*,
+    settings::Settings,
+    tray::{Tray, TrayEvent},
+};
 
 use crate::{
     config::{Config, OpenMode},
@@ -48,6 +53,7 @@ pub use crate::layout::DropState;
 
 pub(crate) const ID: &str = "org.hexmoss.Pulse";
 pub(crate) const SPECTRUM_TICK: Duration = Duration::from_millis(25);
+pub(crate) const STANDALONE_POSITION_TICK: Duration = Duration::from_millis(250);
 pub(crate) const SEEK_SECONDS: i64 = 5;
 pub(crate) const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 pub(crate) const VOLUME_STEP: f32 = 0.05;
@@ -112,8 +118,16 @@ fn main() -> ExitCode {
         .min_size(MIN_WINDOW_WIDTH, initial_height)
         .max_size(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
         .about(about)
+        .keeps_running()
         .keep_in_background(initial_config.keep_in_background)
-        .on_arguments_in(cli::parse_arguments)
+        .on_arguments_in(|arguments, cwd| {
+            let messages = cli::parse_arguments(arguments, cwd);
+            if messages.is_empty() && arguments.is_empty() {
+                vec![Message::Activate(None)]
+            } else {
+                messages
+            }
+        })
         .run(move |sender| {
             Pulse::new(
                 sender,
@@ -232,14 +246,20 @@ pub enum Message {
     SetPlaylistVisible(bool),
     TogglePlaylistDetached,
     SetPlaylistDetached(bool),
+    AttachPlaylist,
     DetachCarried,
     AttachDropped,
     SetExpandedHeight(u32),
     DeckSized(f32),
     WindowChanged(WindowGeometry),
+    PlaylistWindowChanged(WindowGeometry),
+    PlaylistWindowScrolled(bool),
     SetPreferencesOpen(bool),
     SpectrumTick,
+    Activate(Option<String>),
+    Tray(TrayEvent),
     CloseRequested,
+    PlaylistCloseRequested,
     Quit,
     #[cfg(test)]
     TestPlaced(&'static str, Placed),
@@ -259,7 +279,7 @@ pub struct Pulse {
     pub(crate) mpris: MprisService,
     global_shortcuts: GlobalShortcutsService,
     pub(crate) global_shortcuts_state: GlobalShortcutsState,
-    state_saver: StateSaver,
+    pub(crate) state_saver: StateSaver,
     pub(crate) cache_dir: PathBuf,
     pub(crate) queue: Queue,
     pub(crate) undo_stack: VecDeque<QueueSnapshot>,
@@ -287,6 +307,10 @@ pub struct Pulse {
     pub(crate) reorder: Reorder<u64>,
     pub(crate) playlist_visible: bool,
     pub(crate) playlist_detached: bool,
+    pub(crate) main_window_visible: bool,
+    pub(crate) background_hidden: bool,
+    pub(crate) tray_enabled: bool,
+    pub(crate) tray: Option<Tray>,
     pub(crate) expanded_height: Option<u32>,
     pub(crate) undo_toast: Option<(u64, UndoToastKind)>,
     pub(crate) undo_toast_gen: u64,
@@ -308,6 +332,8 @@ pub struct Pulse {
     pub(crate) prev_restart_ready: bool,
     pub(crate) last_position: Duration,
     pub(crate) suspended: bool,
+    pub(crate) playlist_suspended: bool,
+    pub(crate) playlist_window_scrolled: bool,
     #[cfg(test)]
     pub(crate) test_places: HashMap<&'static str, Placed>,
     #[cfg(test)]
@@ -348,6 +374,7 @@ impl Pulse {
             state_saver,
             initial_state,
             cache_dir,
+            true,
         )
     }
 
@@ -387,6 +414,7 @@ impl Pulse {
             state_saver,
             initial_state,
             cache_dir,
+            false,
         )
     }
 
@@ -403,6 +431,7 @@ impl Pulse {
         state_saver: StateSaver,
         initial_state: Option<PersistedState>,
         cache_dir: PathBuf,
+        tray_enabled: bool,
     ) -> Self {
         let initial_config = config::load(&settings);
         sender.set_keep_in_background(initial_config.keep_in_background);
@@ -442,6 +471,10 @@ impl Pulse {
             reorder: Reorder::new(),
             playlist_visible: false,
             playlist_detached: false,
+            main_window_visible: true,
+            background_hidden: false,
+            tray_enabled,
+            tray: None,
             expanded_height: None,
             undo_toast: None,
             undo_toast_gen: 0,
@@ -463,6 +496,8 @@ impl Pulse {
             prev_restart_ready: false,
             last_position: Duration::ZERO,
             suspended: false,
+            playlist_suspended: false,
+            playlist_window_scrolled: false,
             #[cfg(test)]
             test_places: HashMap::new(),
             #[cfg(test)]
@@ -473,6 +508,7 @@ impl Pulse {
             test_resize_count: Cell::new(0),
         };
         pulse.restore_persisted(initial_state);
+        pulse.sync_tray();
         pulse
     }
 
@@ -548,68 +584,6 @@ impl Pulse {
         }
     }
 
-    fn restore_persisted(&mut self, saved: Option<PersistedState>) {
-        let Some(saved) = saved else {
-            return;
-        };
-        self.volume = if saved.volume.is_finite() {
-            saved.volume.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        if self.volume > 0.001 {
-            self.last_nonzero_volume = self.volume;
-        }
-        self.muted = saved.muted;
-        self.playlist_visible = saved.playlist_visible;
-        self.playlist_detached = saved.playlist_detached;
-        self.expanded_height = saved
-            .expanded_height
-            .filter(|&height| height > 0)
-            .map(|height| height.min(DEFAULT_WINDOW_SIZE.1));
-        self.engine.set_volume(self.volume);
-        self.engine.set_muted(self.muted);
-        self.queue.restore_unchecked(&saved);
-        if self.queue.is_empty() {
-            return;
-        }
-        let ids: Vec<(u64, PathBuf)> = self
-            .queue
-            .items()
-            .iter()
-            .map(|item| (item.id, item.path.clone()))
-            .collect();
-        let priority_id = self.queue.current().map(|item| item.id);
-        self.spawn_meta_batch(ids.clone(), priority_id);
-        let generation = self.open_generation;
-        self.sender
-            .spawn_blocking(move || Message::PruneUnavailableRestored {
-                generation,
-                missing_ids: Queue::find_unavailable_ids(&ids),
-            })
-            .detach();
-        let resume = Duration::from_millis(saved.position_ms);
-        self.load_current_with_persist(resume, false, false);
-    }
-
-    fn persisted_snapshot(&self) -> PersistedState {
-        let mut snapshot = self
-            .queue
-            .snapshot(self.current_position(), self.volume, self.muted);
-        snapshot.playlist_visible = self.playlist_visible;
-        snapshot.playlist_detached = self.playlist_detached;
-        snapshot.expanded_height = self.expanded_height;
-        snapshot
-    }
-
-    pub(crate) fn persist_state(&self) {
-        self.state_saver.save(self.persisted_snapshot());
-    }
-
-    pub(crate) fn persist_state_sync(&self) {
-        self.state_saver.save_sync(self.persisted_snapshot());
-    }
-
     pub(crate) fn sync_mpris(&self) {
         let current = self.queue.current();
         let duration = current.map_or(Duration::ZERO, |item| self.current_duration(item));
@@ -632,15 +606,20 @@ impl Pulse {
             can_go_previous: self.can_step_previous(),
         };
         self.mpris.update(state);
+        self.update_tray();
     }
 
     pub(crate) fn apply(&mut self, message: Message) -> bool {
         match message {
             Message::SpectrumTick => return self.step_spectrum(),
             Message::OpenExternal { paths, mode } => {
+                let restored = !self.config.keep_in_background
+                    && !self.main_window_shown()
+                    && !self.playlist_window_open()
+                    && self.activate(None);
                 let replace = mode.unwrap_or(self.config.open_mode).replaces();
                 self.open_paths(paths, replace, OpenOrigin::External);
-                return false;
+                return restored;
             }
             Message::OpenPaths { paths, replace } => {
                 self.open_paths(paths, replace, OpenOrigin::External);
@@ -673,14 +652,18 @@ impl Pulse {
                 self.choosing = None;
                 match result {
                     Ok(paths) if !paths.is_empty() => {
-                        self.open_paths(paths, replace, OpenOrigin::MainWindow);
+                        let origin = if self.playlist_standalone() {
+                            OpenOrigin::PlaylistWindow
+                        } else {
+                            OpenOrigin::MainWindow
+                        };
+                        self.open_paths(paths, replace, origin);
                         return false;
                     }
                     Ok(_) => return false,
                     Err(error) => {
                         self.undo_toast = None;
-                        self.sender
-                            .toast(tr!("toast-cannot-choose", error = error.to_string()));
+                        self.show_toast(tr!("toast-cannot-choose", error = error.to_string()));
                     }
                 }
             }
@@ -795,70 +778,6 @@ impl Pulse {
             other => return self.apply_window_message(other),
         }
         true
-    }
-
-    fn apply_window_message(&mut self, message: Message) -> bool {
-        match message {
-            Message::TogglePlaylist => {
-                self.set_playlist_mode(!self.playlist_visible, self.playlist_detached)
-            }
-            Message::SetPlaylistVisible(visible) => {
-                self.set_playlist_mode(visible, self.playlist_detached)
-            }
-            Message::TogglePlaylistDetached => {
-                self.set_playlist_mode(true, !self.playlist_detached)
-            }
-            Message::SetPlaylistDetached(detached) => self.set_playlist_mode(true, detached),
-            Message::DetachCarried => {
-                self.set_playlist_mode(true, true);
-                self.sender.carry_window(view::PLAYLIST_WINDOW);
-                true
-            }
-            Message::AttachDropped => {
-                self.drop_state = DropState::Idle;
-                self.set_playlist_mode(true, false);
-                true
-            }
-            Message::SetExpandedHeight(height) => {
-                let next = (height > 0).then_some(height.min(DEFAULT_WINDOW_SIZE.1));
-                if self.expanded_height == next {
-                    return false;
-                }
-                self.expanded_height = next;
-                self.persist_state();
-                true
-            }
-            Message::DeckSized(height) => self.apply_deck_sized(height),
-            Message::WindowChanged(geometry) => self.apply_window_changed(&geometry),
-            Message::SetPreferencesOpen(open) => {
-                let changed = self.preferences_open != open;
-                self.preferences_open = open;
-                changed
-            }
-            Message::CloseRequested | Message::Quit => {
-                self.quit();
-                false
-            }
-            #[cfg(test)]
-            Message::TestPlaced(name, placed) => {
-                self.test_places.insert(name, placed);
-                false
-            }
-            #[cfg(test)]
-            Message::TestRowPlaced(id, placed) => {
-                self.test_row_places.borrow_mut().insert(id, placed);
-                false
-            }
-            _ => false,
-        }
-    }
-
-    /// Saves the queue at once, then closes both windows and ends the program.
-    pub(crate) fn quit(&mut self) {
-        self.persist_state_sync();
-        self.quitting = true;
-        self.sender.close();
-        self.sender.quit();
     }
 }
 

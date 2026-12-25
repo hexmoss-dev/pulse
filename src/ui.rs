@@ -4,6 +4,7 @@
 mod deck;
 mod playlist;
 mod preferences;
+mod standalone;
 
 use std::time::Duration;
 
@@ -13,10 +14,12 @@ pub use self::deck::{placeholder_waveform_segments, waveform_segments};
 #[cfg(test)]
 pub use self::playlist::pressed_with;
 pub use self::playlist::{
-    PLAYLIST_DRAG, TrackListCache, lifted_row, playlist_title, playlist_window_content,
-    playlist_window_list, select_toggle, selection_actions, track_row_key,
+    PLAYLIST_DRAG, PlaylistWindowMode, PlaylistWindowView, TrackListCache, TrackListMemo,
+    lifted_row, playlist_title, playlist_window_content, select_toggle, selection_actions,
+    track_list_memo, track_row_key,
 };
 pub use self::preferences::preferences_dialog;
+pub use self::standalone::{STANDALONE_WIDE_WIDTH, StandalonePlayback};
 use crate::{DropState, Message, PendingConfirm, Pulse, tr};
 
 const DROP_INSET: f32 = 8.0;

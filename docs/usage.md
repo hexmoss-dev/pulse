@@ -45,9 +45,14 @@ With a touchscreen, tapping a row plays it. Select Tracks starts choosing rows: 
 
 ## A playlist window of its own
 
-Detach Playlist, or dragging the playlist's header off the window, moves the playlist into a window of its own, and the main window shrinks to the player. The playlist window has the same rows and header, with Add Files, Select Tracks, and Attach Playlist on its toolbar; only the detached playlist window can be resized freely in both directions and maximized.
+Detach Playlist (`Ctrl+Shift+D`), or dragging the playlist's header off the window, moves the playlist into a window of its own, and the main window shrinks to the player. The playlist window has the same rows and header, with Add Files, Select Tracks, and Attach Playlist on its toolbar; only the detached playlist window can be resized freely in both directions and maximized.
 
-Attach Playlist, dragging the playlist window's header onto the main window, or closing the playlist window (its close button or `Ctrl+W`) puts the playlist back under the player. `Ctrl+Q` in either window, or closing the main window, saves the playlist and quits Pulse. Pulse reopens with the playlist shown, hidden, or in its own window as it was.
+Closing the main window while the playlist window is open hides the main window and turns the playlist window into a standalone player:
+
+- Wide windows (680 pixels and wider) place Previous, Play or Pause, Next, and a scrubbable seek bar in the top toolbar alongside the playlist actions.
+- Narrower windows place a floating timeline and playback controls pill at the bottom with the playlist scrolling behind it; Select Tracks temporarily replaces that pill with the selection actions bar.
+
+Attach Playlist (`Ctrl+Shift+D`), dragging the playlist window's header onto the main window, or closing the playlist window while the main window is open puts the playlist back under the player at the fixed 360 by 720 pixel docked size. Closing the last visible window hides Pulse to the background while Keep in Background is enabled, or saves the playlist and quits otherwise. Reopening Pulse from the launcher, tray icon, or desktop media controls focuses the open standalone playlist window. `Ctrl+Q` in either window saves the playlist and quits Pulse. Pulse reopens with the playlist shown, hidden, or in its own window as it was.
 
 ## Preferences
 
@@ -88,6 +93,7 @@ Both windows take these keys.
 | Open files | `Ctrl+O` |
 | Open folder | `Ctrl+Shift+O` |
 | Show or hide the playlist | `F8` |
+| Detach or attach the playlist | `Ctrl+Shift+D` |
 | Select the previous or next track | `Up`, `Down` |
 | Play the selected track | `Enter` |
 | Move the selected tracks up or down | `Alt+Up`, `Alt+Down` |
