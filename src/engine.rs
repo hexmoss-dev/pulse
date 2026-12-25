@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use meridian_media::audio::AudioOutput;
+use meridian_media::audio::{AudioError, AudioOutput};
 
 use crate::{
     decode::{DecodeError, DecodedAudio},
@@ -325,7 +325,7 @@ impl WorkerState {
         sample_rate: u32,
         channels: usize,
         paused: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), AudioError> {
         let wanted = (sample_rate, channels);
         if self.output.as_ref().is_some_and(AudioOutput::is_alive) && self.output_spec == wanted {
             return Ok(());
@@ -346,7 +346,7 @@ impl WorkerState {
                 }
                 self.output = OutputState::Unavailable;
                 self.output_spec = (0, 0);
-                Err(error.to_string())
+                Err(error)
             }
         }
     }
@@ -416,11 +416,11 @@ fn dispatch_command(
                 && let Some(audio) = &state.audio
             {
                 let (rate, channels) = (audio.sample_rate(), audio.channels());
-                if let Err(message) = state.ensure_output(rate, channels, false) {
+                if let Err(error) = state.ensure_output(rate, channels, false) {
                     set_worker_playing(state, shared, false);
                     on_event(EngineEvent::Error {
                         generation: state.generation,
-                        message,
+                        message: error.to_string(),
                     });
                     return true;
                 }
@@ -500,10 +500,10 @@ fn load_track(
         generation,
         duration,
     });
-    if autoplay && let Some(message) = output_err {
+    if autoplay && let Some(error) = output_err {
         on_event(EngineEvent::Error {
             generation,
-            message,
+            message: error.to_string(),
         });
     }
 }
@@ -514,7 +514,7 @@ fn publish_loaded_track(
     decoded: DecodedAudio,
     landed: Duration,
     autoplay: bool,
-) -> (Option<Duration>, Option<String>) {
+) -> (Option<Duration>, Option<AudioError>) {
     let sample_rate = decoded.sample_rate();
     let channels = decoded.channels();
     let duration = decoded.duration();
@@ -569,11 +569,11 @@ fn pump_audio(state: &mut WorkerState, shared: &EngineShared, on_event: &impl Fn
             return;
         };
         let (rate, channels) = (audio.sample_rate(), audio.channels());
-        if let Err(message) = state.ensure_output(rate, channels, !state.playing) {
+        if let Err(error) = state.ensure_output(rate, channels, !state.playing) {
             set_worker_playing(state, shared, false);
             on_event(EngineEvent::Error {
                 generation: state.generation,
-                message,
+                message: error.to_string(),
             });
             return;
         }
@@ -643,7 +643,7 @@ fn refill_pending_pcm(
                 state.eof = true;
                 return true;
             }
-            Err(DecodeError::Media(meridian_media::audio::AudioError::Symphonia(
+            Err(DecodeError::Media(AudioError::Symphonia(
                 symphonia::core::errors::Error::DecodeError(msg),
             ))) => {
                 consecutive_errors += 1;

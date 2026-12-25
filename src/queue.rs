@@ -5,7 +5,7 @@ mod persistence;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -748,12 +748,20 @@ fn is_valid_permutation(order: &[usize], len: usize) -> bool {
     true
 }
 
-fn check_readable_file(path: &Path) -> Result<(), String> {
-    let meta = fs::metadata(path).map_err(|err| err.to_string())?;
+#[derive(Debug, thiserror::Error)]
+enum TrackFileError {
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error("not a regular file")]
+    NotRegularFile,
+}
+
+fn check_readable_file(path: &Path) -> Result<(), TrackFileError> {
+    let meta = fs::metadata(path)?;
     if !meta.is_file() {
-        return Err("not a regular file".to_owned());
+        return Err(TrackFileError::NotRegularFile);
     }
-    fs::File::open(path).map_err(|err| err.to_string())?;
+    fs::File::open(path)?;
     Ok(())
 }
 
