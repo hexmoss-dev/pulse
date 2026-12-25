@@ -81,8 +81,39 @@ fn root_interface_advertises_and_emits_raise() {
     assert!(matches!(received[0], MprisCommand::Raise));
 }
 
+fn send_open_uri_on_loop(
+    looping: &mut meridian_loop::Loop,
+    client_bus: Connection,
+    uri: &'static str,
+) {
+    let done = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&done);
+    meridian_loop::spawn(async move {
+        let dbus = DBusProxy::new(&client_bus).await.expect("dbus proxy");
+        let name = BusName::try_from(PRIMARY_BUS_NAME).expect("valid bus name");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dbus.name_has_owner(name.clone()).await.unwrap_or(false) {
+            assert!(Instant::now() < deadline, "MPRIS name never appeared");
+            meridian_loop::sleep(Duration::from_millis(15)).await;
+        }
+        client_bus
+            .call_method(
+                Some(PRIMARY_BUS_NAME),
+                MPRIS_PATH,
+                Some("org.mpris.MediaPlayer2.Player"),
+                "OpenUri",
+                &(uri,),
+            )
+            .await
+            .expect("OpenUri D-Bus call succeeds");
+        done_flag.store(true, Ordering::Release);
+    });
+    looping.turn_until(|| done.load(Ordering::Acquire));
+}
+
 #[test]
 fn headless_dbus_open_uri_delivers_command_over_session_bus() {
+    let mut looping = meridian_loop::Loop::new().expect("creates event loop");
     let daemon = PrivateBus::start();
     let (tx, rx) = mpsc::channel();
     let (service_bus, client_bus) = zbus::block_on(async {
@@ -96,26 +127,7 @@ fn headless_dbus_open_uri_delivers_command_over_session_bus() {
             let _ = tx.send(cmd);
         });
 
-    // Wait for the background MPRIS loop to claim the bus name.
-    zbus::block_on(async {
-        let dbus = DBusProxy::new(&client_bus).await.expect("dbus proxy");
-        let name = BusName::try_from(PRIMARY_BUS_NAME).expect("valid bus name");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !dbus.name_has_owner(name.clone()).await.unwrap_or(false) {
-            assert!(Instant::now() < deadline, "MPRIS name never appeared");
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        client_bus
-            .call_method(
-                Some(PRIMARY_BUS_NAME),
-                MPRIS_PATH,
-                Some("org.mpris.MediaPlayer2.Player"),
-                "OpenUri",
-                &("file:///music/test%20song.flac",),
-            )
-            .await
-            .expect("OpenUri D-Bus call succeeds");
-    });
+    send_open_uri_on_loop(&mut looping, client_bus, "file:///music/test%20song.flac");
 
     let cmd = rx
         .recv_timeout(Duration::from_secs(5))
@@ -123,6 +135,45 @@ fn headless_dbus_open_uri_delivers_command_over_session_bus() {
     assert!(matches!(
         cmd,
         MprisCommand::OpenUri(ref uri) if uri == "file:///music/test%20song.flac"
+    ));
+    drop(service);
+}
+
+#[test]
+fn mpris_service_runs_on_meridian_loop_without_blocking_thread() {
+    let mut looping = meridian_loop::Loop::new().expect("creates event loop");
+    let daemon = PrivateBus::start();
+    let (tx, rx) = mpsc::channel();
+    let (service_bus, client_bus) = zbus::block_on(async {
+        let service_bus = daemon.connect().await;
+        let client_bus = daemon.connect().await;
+        (service_bus, client_bus)
+    });
+
+    let service =
+        MprisService::start_on_connection(service_bus, PRIMARY_BUS_NAME.to_owned(), move |cmd| {
+            let _ = tx.send(cmd);
+        });
+
+    std::thread::sleep(Duration::from_millis(80));
+    let claimed_without_loop = zbus::block_on(async {
+        let dbus = DBusProxy::new(&client_bus).await.expect("dbus proxy");
+        let name = BusName::try_from(PRIMARY_BUS_NAME).expect("valid bus name");
+        dbus.name_has_owner(name).await.unwrap_or(false)
+    });
+    assert!(
+        !claimed_without_loop,
+        "MPRIS task claimed bus name off-thread without meridian_loop turning"
+    );
+
+    send_open_uri_on_loop(&mut looping, client_bus, "file:///music/loop.flac");
+
+    let cmd = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receives OpenUri command");
+    assert!(matches!(
+        cmd,
+        MprisCommand::OpenUri(ref uri) if uri == "file:///music/loop.flac"
     ));
     drop(service);
 }

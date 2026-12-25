@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
@@ -176,11 +177,17 @@ pub struct MprisService {
     shared: Arc<SharedMpris>,
     wake: async_channel::Sender<()>,
     stop: Arc<AtomicBool>,
+    task: Option<meridian_loop::Task>,
 }
 
 impl MprisService {
-    /// Starts the background MPRIS2 service; silently no-ops when no session bus is available.
-    pub fn start(on_command: impl Fn(MprisCommand) + Send + Sync + 'static) -> Self {
+    fn spawn_with<F>(
+        on_command: impl Fn(MprisCommand) + Send + Sync + 'static,
+        build_future: impl FnOnce(Arc<SharedMpris>, async_channel::Receiver<()>, Arc<AtomicBool>) -> F,
+    ) -> Self
+    where
+        F: Future<Output = ()> + 'static,
+    {
         let shared = Arc::new(SharedMpris {
             state: Mutex::new(MprisState::default()),
             position_us: AtomicU64::new(0),
@@ -189,12 +196,20 @@ impl MprisService {
         });
         let (wake, rx) = async_channel::bounded::<()>(1);
         let stop = Arc::new(AtomicBool::new(false));
-        let bg_shared = Arc::clone(&shared);
-        let bg_stop = Arc::clone(&stop);
-        meridian_loop::spawn_off_thread(move || {
-            zbus::block_on(run_mpris_loop(bg_shared, rx, bg_stop));
-        });
-        Self { shared, wake, stop }
+        let task =
+            meridian_loop::Task::start(build_future(Arc::clone(&shared), rx, Arc::clone(&stop)));
+        Self {
+            shared,
+            wake,
+            stop,
+            task: Some(task),
+        }
+    }
+
+    /// Starts the MPRIS2 service on the active `meridian_loop`; silently no-ops
+    /// when no session bus is available.
+    pub fn start(on_command: impl Fn(MprisCommand) + Send + Sync + 'static) -> Self {
+        Self::spawn_with(on_command, run_mpris_loop)
     }
 
     /// Starts the MPRIS2 service on an explicit D-Bus connection and bus name for headless tests.
@@ -204,26 +219,9 @@ impl MprisService {
         bus_name: String,
         on_command: impl Fn(MprisCommand) + Send + Sync + 'static,
     ) -> Self {
-        let shared = Arc::new(SharedMpris {
-            state: Mutex::new(MprisState::default()),
-            position_us: AtomicU64::new(0),
-            on_command: Box::new(on_command),
-            seeked_us: Mutex::new(None),
-        });
-        let (wake, rx) = async_channel::bounded::<()>(1);
-        let stop = Arc::new(AtomicBool::new(false));
-        let bg_shared = Arc::clone(&shared);
-        let bg_stop = Arc::clone(&stop);
-        meridian_loop::spawn_off_thread(move || {
-            zbus::block_on(run_mpris_on_bus(
-                bus,
-                Some(bus_name),
-                bg_shared,
-                rx,
-                bg_stop,
-            ));
-        });
-        Self { shared, wake, stop }
+        Self::spawn_with(on_command, move |shared, rx, stop| {
+            run_mpris_on_bus(bus, Some(bus_name), shared, rx, stop)
+        })
     }
 
     /// Inert MPRIS handle for headless tests.
@@ -240,6 +238,7 @@ impl MprisService {
             shared,
             wake,
             stop: Arc::new(AtomicBool::new(true)),
+            task: None,
         }
     }
 
@@ -288,6 +287,7 @@ impl Drop for MprisService {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.wake.close();
+        self.task.take();
     }
 }
 
