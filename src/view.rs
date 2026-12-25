@@ -75,13 +75,12 @@ impl Pulse {
         let select_btn = ui::select_toggle(self, false);
         let title = ui::playlist_title(self);
         let lifted = ui::lifted_row(self);
-        let pill_actions = ui::selection_actions(self);
+        let pill_actions = self.selecting.then(|| ui::selection_actions(self));
         let undo_toast = self.undo_toast;
         let confirm = self
             .confirm_in_playlist_window
             .then(|| ui::confirm_dialog(self))
             .flatten();
-        let selecting = self.selecting;
         let escape_exits_selecting = self.selecting && self.reorder.dragging().is_none();
         let visible = self.playlist_visible;
         let show_drop_halo = self.drop_state == crate::DropState::HoveringPlaylist;
@@ -101,7 +100,7 @@ impl Pulse {
                 icon_button("view-restore-symbolic", tr!("action-attach-playlist"))
                     .on_press(Message::SetPlaylistDetached(false)),
             )
-            .when(selecting, |page| page.action_pill(pill_actions));
+            .when_some(pill_actions, Page::action_pill);
             let mut over: Vec<View<Message>> = Vec::new();
             over.extend(lifted);
             if let Some(notice) = undo_toast_view(undo_toast, win_cx.suspended()) {

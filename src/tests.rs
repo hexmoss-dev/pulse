@@ -1,5 +1,6 @@
 mod core;
 mod input;
+mod playlist;
 mod windows;
 
 use std::{fs, path::Path, time::Duration};

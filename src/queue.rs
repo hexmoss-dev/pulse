@@ -7,6 +7,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -67,7 +68,7 @@ pub struct QueueItem {
 /// Purely in-memory queue snapshot captured before destructive queue replacements or clears.
 #[derive(Debug, Clone)]
 pub struct QueueSnapshot {
-    items: Vec<QueueItem>,
+    items: Vec<Rc<QueueItem>>,
     current: Option<usize>,
     shuffle_order: Vec<usize>,
 }
@@ -75,7 +76,7 @@ pub struct QueueSnapshot {
 /// Ordered audio playback queue with optional shuffle permutation and repeat mode.
 #[derive(Debug, Clone, Default)]
 pub struct Queue {
-    items: Vec<QueueItem>,
+    items: Vec<Rc<QueueItem>>,
     ids: Vec<u64>,
     id_index: HashMap<u64, usize>,
     current: Option<usize>,
@@ -94,7 +95,7 @@ impl Queue {
         }
     }
 
-    pub fn items(&self) -> &[QueueItem] {
+    pub fn items(&self) -> &[Rc<QueueItem>] {
         &self.items
     }
 
@@ -124,7 +125,9 @@ impl Queue {
     }
 
     pub fn current(&self) -> Option<&QueueItem> {
-        self.current.and_then(|idx| self.items.get(idx))
+        self.current
+            .and_then(|idx| self.items.get(idx))
+            .map(Rc::as_ref)
     }
 
     pub fn shuffle(&self) -> bool {
@@ -155,14 +158,14 @@ impl Queue {
             let id = self.alloc_id();
             let idx = self.items.len();
             let title = fallback_title(&path);
-            self.items.push(QueueItem {
+            self.items.push(Rc::new(QueueItem {
                 id,
                 path,
                 title,
                 artist: None,
                 album: None,
                 duration: None,
-            });
+            }));
             self.ids.push(id);
             self.id_index.insert(id, idx);
             added.push(id);
@@ -213,12 +216,13 @@ impl Queue {
         let Some(&idx) = self.id_index.get(&id) else {
             return false;
         };
-        let item = &mut self.items[idx];
+        let item = &self.items[idx];
         let duration_changed = duration.is_some() && item.duration != duration;
         if item.title == title && item.artist == artist && item.album == album && !duration_changed
         {
             return false;
         }
+        let item = Rc::make_mut(&mut self.items[idx]);
         item.title = title;
         item.artist = artist;
         item.album = album;
@@ -234,7 +238,7 @@ impl Queue {
         let mut changed = false;
         for item in &mut self.items {
             if item.path == path && item.duration != Some(duration) {
-                item.duration = Some(duration);
+                Rc::make_mut(item).duration = Some(duration);
                 changed = true;
             }
         }
@@ -248,10 +252,7 @@ impl Queue {
         let Some(&idx) = self.id_index.get(&id) else {
             return false;
         };
-        if self.current != Some(idx) {
-            self.current = Some(idx);
-            self.bump_revision();
-        }
+        self.current = Some(idx);
         true
     }
 
@@ -528,10 +529,7 @@ impl Queue {
             return None;
         };
         let next_idx = self.index_at_order(next_pos)?;
-        if self.current != Some(next_idx) {
-            self.current = Some(next_idx);
-            self.bump_revision();
-        }
+        self.current = Some(next_idx);
         Some(next_idx)
     }
 
@@ -550,10 +548,7 @@ impl Queue {
             return None;
         };
         let prev_idx = self.index_at_order(prev_pos)?;
-        if self.current != Some(prev_idx) {
-            self.current = Some(prev_idx);
-            self.bump_revision();
-        }
+        self.current = Some(prev_idx);
         Some(prev_idx)
     }
 
@@ -579,11 +574,7 @@ impl Queue {
         self.append(state.paths.iter().cloned());
         if !self.items.is_empty() {
             let last = self.items.len() - 1;
-            let next_current = Some(state.current.map_or(0, |cur| cur.min(last)));
-            if self.current != next_current {
-                self.current = next_current;
-                self.bump_revision();
-            }
+            self.current = Some(state.current.map_or(0, |cur| cur.min(last)));
         }
         self.repeat = state.repeat;
         self.set_shuffle(state.shuffle);
@@ -621,7 +612,7 @@ impl Queue {
     }
 
     fn apply_permutation(&mut self, order: &[usize]) {
-        let mut slots: Vec<Option<QueueItem>> = self.items.drain(..).map(Some).collect();
+        let mut slots: Vec<Option<Rc<QueueItem>>> = self.items.drain(..).map(Some).collect();
         let mut remap = vec![0_usize; order.len()];
         self.items.reserve(order.len());
         self.ids.clear();

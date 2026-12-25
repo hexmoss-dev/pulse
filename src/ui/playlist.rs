@@ -1,6 +1,8 @@
 //! The playlist: its panel docked under the deck, the detached window's
 //! content, the rows both share, and the actions on chosen rows.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{collections::HashSet, rc::Rc};
 
 use meridian_toolkit::{paint, prelude::*, style};
@@ -29,18 +31,21 @@ enum RowTrailing {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TrackListKey {
     queue_rev: u64,
+    current_id: Option<u64>,
     selection_rev: u64,
     selecting: bool,
     drag_slot: Option<(u64, Option<usize>, usize)>,
+    row_height_bits: u32,
 }
 
 #[derive(Clone)]
 struct TrackListMemo {
     key: TrackListKey,
-    items: Rc<Vec<QueueItem>>,
-    current_id: Option<u64>,
+    items: Rc<Vec<Rc<QueueItem>>>,
     selected: Rc<HashSet<u64>>,
     reorder: Rc<Reorder<u64>>,
+    #[cfg(test)]
+    rows_built: Rc<Cell<usize>>,
 }
 
 impl PartialEq for TrackListMemo {
@@ -179,9 +184,11 @@ fn drag_slot_key(reorder: &Reorder<u64>) -> Option<(u64, Option<usize>, usize)> 
 fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
     let key = TrackListKey {
         queue_rev: pulse.queue.revision(),
+        current_id: pulse.queue.current().map(|item| item.id),
         selection_rev: pulse.selection_rev,
         selecting: pulse.selecting,
         drag_slot: drag_slot_key(&pulse.reorder),
+        row_height_bits: row_height().to_bits(),
     };
     let mut slot = pulse.track_list_cache.borrow_mut();
     if let Some(cached) = slot.as_ref()
@@ -208,9 +215,10 @@ fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
     let built = TrackListMemo {
         key,
         items,
-        current_id: pulse.queue.current().map(|item| item.id),
         selected,
         reorder,
+        #[cfg(test)]
+        rows_built: Rc::clone(&pulse.test_rows_built),
     };
     *slot = Some(TrackListCache {
         memo: built.clone(),
@@ -233,32 +241,43 @@ fn build_track_list(data: &TrackListMemo) -> View<Message> {
             .expand()
             .into();
     }
-    let total = data.items.len();
-    let current = data.current_id;
+    let items = Rc::clone(&data.items);
+    let selected = Rc::clone(&data.selected);
+    let total = items.len();
+    let current = data.key.current_id;
     let selecting = data.key.selecting;
+    let estimated_row_height = f32::from_bits(data.key.row_height_bits);
     let unknown_artist = tr!("unknown-artist");
     let track_actions = tr!("action-track-actions");
-    let rows = data.items.iter().enumerate().map(|(index, item)| {
-        let active = current == Some(item.id);
-        let selected = data.selected.contains(&item.id);
-        (
-            item.id,
-            track_row(
-                item,
-                index,
-                total,
-                active,
-                selected,
-                selecting,
-                RowTrailing::Actions,
-                &unknown_artist,
-                &track_actions,
-            ),
-        )
-    });
+    #[cfg(test)]
+    let rows_built = Rc::clone(&data.rows_built);
     let card = data
         .reorder
-        .card(0, rows, Message::QueueReorder)
+        .lazy_card(
+            0,
+            total,
+            estimated_row_height,
+            |index| data.items[index].id,
+            move |index, _| {
+                #[cfg(test)]
+                rows_built.set(rows_built.get() + 1);
+                let item = &items[index];
+                let active = current == Some(item.id);
+                let is_selected = selected.contains(&item.id);
+                track_row(
+                    item,
+                    index,
+                    total,
+                    active,
+                    is_selected,
+                    selecting,
+                    RowTrailing::Actions,
+                    &unknown_artist,
+                    &track_actions,
+                )
+            },
+            Message::QueueReorder,
+        )
         .align(Align::Fill, Align::Start);
     #[cfg(test)]
     let card = card.on_placed(|at| Message::TestPlaced("playlist", at));
@@ -377,7 +396,7 @@ fn track_row(
         .key(track_row_key(id));
     #[cfg(test)]
     let row_view = if trailing == RowTrailing::Actions {
-        row_view
+        row_view.on_placed(move |at| Message::TestRowPlaced(id, at))
     } else {
         row_view.on_placed(|at| Message::TestPlaced("lifted-row", at))
     };
@@ -424,9 +443,8 @@ pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
         };
         let total = pulse.queue.len();
         let current = pulse.queue.current().map(|item| item.id);
-        let item = &pulse.queue.items()[index];
+        let item = pulse.queue.items()[index].as_ref();
         let unknown_artist = tr!("unknown-artist");
-        let track_actions = tr!("action-track-actions");
         let trailing = if pulse.reorder.dragging_items().len() > 1 {
             RowTrailing::BadgeClearance
         } else {
@@ -441,7 +459,7 @@ pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
             pulse.selecting,
             trailing,
             &unknown_artist,
-            &track_actions,
+            "",
         )
     })
 }
