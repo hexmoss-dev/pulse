@@ -82,6 +82,7 @@ impl Pulse {
             .then(|| ui::confirm_dialog(self))
             .flatten();
         let selecting = self.selecting;
+        let escape_exits_selecting = self.selecting && self.reorder.dragging().is_none();
         let visible = self.playlist_visible;
         let show_drop_halo = self.drop_state == crate::DropState::HoveringPlaylist;
         let queue_len = self.queue.len();
@@ -115,7 +116,7 @@ impl Pulse {
                 .window_min_size(MIN_WINDOW_WIDTH, PLAYLIST_WINDOW_MIN_HEIGHT)
                 .on_close(Message::SetPlaylistDetached(false))
                 .shortcut("<Control>q", Message::Quit);
-            bind_shortcuts(body, visible, selecting)
+            bind_shortcuts(body, visible, escape_exits_selecting)
         })
         .options(
             WindowOptions::new()
@@ -184,7 +185,11 @@ impl App for Pulse {
             .on_close(Message::CloseRequested)
             .window_min_size(min_width, min_height)
             .window_max_size(max_width, max_height);
-        bind_shortcuts(body, self.playlist_visible, self.selecting)
+        bind_shortcuts(
+            body,
+            self.playlist_visible,
+            self.selecting && self.reorder.dragging().is_none(),
+        )
     }
 
     fn windows(&self) -> Vec<ExtraWindow<Message>> {
@@ -323,7 +328,7 @@ fn shortcut_sections() -> Vec<ShortcutSection> {
 fn bind_shortcuts(
     mut body: Body<Message>,
     playlist_visible: bool,
-    selecting: bool,
+    escape_exits_selecting: bool,
 ) -> Body<Message> {
     for (keys, message) in playback_shortcuts().into_iter().chain(playlist_shortcuts()) {
         let needs_visible_playlist = matches!(
@@ -340,7 +345,7 @@ fn bind_shortcuts(
             body = body.shortcut(key, message.clone());
         }
     }
-    body.when(selecting, |body| {
+    body.when(escape_exits_selecting, |body| {
         body.shortcut("Escape", Message::SetSelecting(false))
     })
 }
