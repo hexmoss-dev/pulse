@@ -4,7 +4,7 @@
 mod persistence;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -76,11 +76,14 @@ pub struct QueueSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct Queue {
     items: Vec<QueueItem>,
+    ids: Vec<u64>,
+    id_index: HashMap<u64, usize>,
     current: Option<usize>,
     shuffle: bool,
     shuffle_order: Vec<usize>,
     repeat: RepeatMode,
     next_id: u64,
+    revision: u64,
 }
 
 impl Queue {
@@ -93,6 +96,18 @@ impl Queue {
 
     pub fn items(&self) -> &[QueueItem] {
         &self.items
+    }
+
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.id_index.get(&id).copied()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn len(&self) -> usize {
@@ -130,9 +145,15 @@ impl Queue {
     pub fn append(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> Vec<u64> {
         let was_empty = self.items.is_empty();
         let start_idx = self.items.len();
-        let mut added = Vec::new();
-        for path in paths {
+        let iter = paths.into_iter();
+        let extra = iter.size_hint().0;
+        self.items.reserve(extra);
+        self.ids.reserve(extra);
+        self.id_index.reserve(extra);
+        let mut added = Vec::with_capacity(extra);
+        for path in iter {
             let id = self.alloc_id();
+            let idx = self.items.len();
             let title = fallback_title(&path);
             self.items.push(QueueItem {
                 id,
@@ -142,6 +163,8 @@ impl Queue {
                 album: None,
                 duration: None,
             });
+            self.ids.push(id);
+            self.id_index.insert(id, idx);
             added.push(id);
         }
         if added.is_empty() {
@@ -151,15 +174,18 @@ impl Queue {
             self.current = Some(0);
         }
         if self.shuffle {
-            let new_indices: Vec<usize> = (start_idx..self.items.len()).collect();
-            self.shuffle_order.extend(new_indices);
+            self.shuffle_order.extend(start_idx..self.items.len());
         }
+        self.bump_revision();
         added
     }
 
     /// Replaces the entire queue with `paths`, selecting `start_index` if non-empty.
     pub fn replace(&mut self, paths: Vec<PathBuf>, start_index: usize) -> Vec<u64> {
+        let had_items = !self.items.is_empty();
         self.items.clear();
+        self.ids.clear();
+        self.id_index.clear();
         self.shuffle_order.clear();
         self.current = None;
         let added = self.append(paths);
@@ -168,11 +194,14 @@ impl Queue {
             if self.shuffle {
                 self.rebuild_shuffle(default_seed());
             }
+        } else if had_items {
+            self.bump_revision();
         }
         added
     }
 
     /// Updates tags/duration for the queued item matching `id`.
+    /// Returns `true` if any visible metadata field changed.
     pub fn update_meta(
         &mut self,
         id: u64,
@@ -180,32 +209,49 @@ impl Queue {
         artist: Option<String>,
         album: Option<String>,
         duration: Option<Duration>,
-    ) {
-        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
-            item.title = title;
-            item.artist = artist;
-            item.album = album;
-            if duration.is_some() {
-                item.duration = duration;
-            }
+    ) -> bool {
+        let Some(&idx) = self.id_index.get(&id) else {
+            return false;
+        };
+        let item = &mut self.items[idx];
+        let duration_changed = duration.is_some() && item.duration != duration;
+        if item.title == title && item.artist == artist && item.album == album && !duration_changed
+        {
+            return false;
         }
+        item.title = title;
+        item.artist = artist;
+        item.album = album;
+        if duration.is_some() {
+            item.duration = duration;
+        }
+        self.bump_revision();
+        true
     }
 
     /// Updates duration for the queued item matching `path` when discovered by decoding.
     pub fn update_duration_for_path(&mut self, path: &Path, duration: Duration) {
+        let mut changed = false;
         for item in &mut self.items {
-            if item.path == path {
+            if item.path == path && item.duration != Some(duration) {
                 item.duration = Some(duration);
+                changed = true;
             }
+        }
+        if changed {
+            self.bump_revision();
         }
     }
 
     /// Selects the track with `id`, returning true if found.
     pub fn select_id(&mut self, id: u64) -> bool {
-        let Some(idx) = self.items.iter().position(|item| item.id == id) else {
+        let Some(&idx) = self.id_index.get(&id) else {
             return false;
         };
-        self.current = Some(idx);
+        if self.current != Some(idx) {
+            self.current = Some(idx);
+            self.bump_revision();
+        }
         true
     }
 
@@ -237,12 +283,15 @@ impl Queue {
         }
         let next_shuffled = self.next_surviving_shuffled(&old_to_new);
         self.items = kept;
+        self.rebuild_indices();
         self.shuffle_order = self
             .shuffle_order
             .iter()
             .filter_map(|&old_idx| old_to_new[old_idx])
             .collect();
-        self.remap_current_after_remove(&old_to_new, next_shuffled)
+        let current_changed = self.remap_current_after_remove(&old_to_new, next_shuffled);
+        self.bump_revision();
+        current_changed
     }
 
     /// Moves an item from `from` to `to` while preserving `current` and `shuffle_order`.
@@ -265,8 +314,8 @@ impl Queue {
             return false;
         }
         let move_set: HashSet<u64> = ids.iter().copied().collect();
-        let mut moved = Vec::new();
-        let mut remaining = Vec::new();
+        let mut moved = Vec::with_capacity(move_set.len().min(self.items.len()));
+        let mut remaining = Vec::with_capacity(self.items.len());
         for (old_idx, item) in self.items.iter().enumerate() {
             if move_set.contains(&item.id) {
                 moved.push(old_idx);
@@ -297,31 +346,48 @@ impl Queue {
     /// `|delta|` slots without reordering selected items relative to each other,
     /// preserving `current` and `shuffle_order`.
     pub fn shift_ids_by(&mut self, ids: &[u64], delta: isize) -> bool {
-        if ids.is_empty() || delta == 0 || self.items.len() < 2 {
+        let len = self.items.len();
+        if ids.is_empty() || delta == 0 || len < 2 {
             return false;
         }
         let selected: HashSet<u64> = ids.iter().copied().collect();
-        let mut order: Vec<usize> = (0..self.items.len()).collect();
-        let mut marks: Vec<bool> = self
-            .items
-            .iter()
-            .map(|item| selected.contains(&item.id))
-            .collect();
-        let steps = delta.unsigned_abs().min(self.items.len());
-        let mut moved_any = false;
-        for _ in 0..steps {
-            let step_moved = if delta < 0 {
-                shift_marked_up(&mut order, &mut marks)
+        let mut selected_indices = Vec::with_capacity(selected.len().min(len));
+        let mut unselected_indices = Vec::with_capacity(len);
+        for (idx, item) in self.items.iter().enumerate() {
+            if selected.contains(&item.id) {
+                selected_indices.push(idx);
             } else {
-                shift_marked_down(&mut order, &mut marks)
-            };
-            if !step_moved {
-                break;
+                unselected_indices.push(idx);
             }
-            moved_any = true;
+        }
+        let count = selected_indices.len();
+        if count == 0 || count == len {
+            return false;
+        }
+        let steps = delta.unsigned_abs();
+        let mut order = vec![usize::MAX; len];
+        let mut moved_any = false;
+        for (pos, &old_idx) in selected_indices.iter().enumerate() {
+            let dest = if delta < 0 {
+                let unmarked_before = old_idx - pos;
+                old_idx - steps.min(unmarked_before)
+            } else {
+                let unmarked_after = (len - 1 - old_idx) - (count - 1 - pos);
+                old_idx + steps.min(unmarked_after)
+            };
+            moved_any |= dest != old_idx;
+            order[dest] = old_idx;
         }
         if !moved_any {
             return false;
+        }
+        let mut unselected = unselected_indices.into_iter();
+        for slot in &mut order {
+            if *slot == usize::MAX {
+                *slot = unselected
+                    .next()
+                    .expect("unselected count equals unassigned order slots");
+            }
         }
         self.apply_permutation(&order);
         true
@@ -349,15 +415,14 @@ impl Queue {
         active_match: Option<(u64, &Path)>,
     ) -> bool {
         self.items = snapshot.items;
-        let max_id = self.items.iter().map(|item| item.id).max().unwrap_or(0);
+        self.rebuild_indices();
+        let max_id = self.ids.iter().copied().max().unwrap_or(0);
         if self.next_id <= max_id {
             self.next_id = max_id + 1;
         }
 
         let matched_idx = active_match.and_then(|(active_id, active_path)| {
-            self.items
-                .iter()
-                .position(|item| item.id == active_id)
+            self.index_of(active_id)
                 .or_else(|| self.items.iter().position(|item| item.path == active_path))
         });
 
@@ -379,14 +444,21 @@ impl Queue {
         } else {
             self.shuffle_order.clear();
         }
+        self.bump_revision();
         preserved_active
     }
 
     /// Clears all items from the queue.
     pub fn clear(&mut self) {
+        if self.items.is_empty() && self.current.is_none() {
+            return;
+        }
         self.items.clear();
+        self.ids.clear();
+        self.id_index.clear();
         self.shuffle_order.clear();
         self.current = None;
+        self.bump_revision();
     }
 
     pub fn set_shuffle(&mut self, enabled: bool) {
@@ -456,7 +528,10 @@ impl Queue {
             return None;
         };
         let next_idx = self.index_at_order(next_pos)?;
-        self.current = Some(next_idx);
+        if self.current != Some(next_idx) {
+            self.current = Some(next_idx);
+            self.bump_revision();
+        }
         Some(next_idx)
     }
 
@@ -475,7 +550,10 @@ impl Queue {
             return None;
         };
         let prev_idx = self.index_at_order(prev_pos)?;
-        self.current = Some(prev_idx);
+        if self.current != Some(prev_idx) {
+            self.current = Some(prev_idx);
+            self.bump_revision();
+        }
         Some(prev_idx)
     }
 
@@ -518,24 +596,49 @@ impl Queue {
         self.append(kept_paths);
         if !self.items.is_empty() {
             let fallback = self.items.len() - 1;
-            self.current = Some(match state.current {
+            let next_current = Some(match state.current {
                 Some(_) => mapped_current.unwrap_or(fallback),
                 None => 0,
             });
+            if self.current != next_current {
+                self.current = next_current;
+                self.bump_revision();
+            }
         }
         self.repeat = state.repeat;
         self.set_shuffle(state.shuffle);
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.ids.clear();
+        self.ids.reserve(self.items.len());
+        self.id_index.clear();
+        self.id_index.reserve(self.items.len());
+        for (idx, item) in self.items.iter().enumerate() {
+            self.ids.push(item.id);
+            self.id_index.insert(item.id, idx);
+        }
     }
 
     fn apply_permutation(&mut self, order: &[usize]) {
         let mut slots: Vec<Option<QueueItem>> = self.items.drain(..).map(Some).collect();
         let mut remap = vec![0_usize; order.len()];
         self.items.reserve(order.len());
+        self.ids.clear();
+        self.ids.reserve(order.len());
         for (new_idx, &old_idx) in order.iter().enumerate() {
             remap[old_idx] = new_idx;
             if let Some(item) = slots[old_idx].take() {
+                self.ids.push(item.id);
                 self.items.push(item);
             }
+        }
+        for idx in self.id_index.values_mut() {
+            *idx = remap[*idx];
         }
         if let Some(cur) = self.current {
             self.current = Some(remap[cur]);
@@ -543,6 +646,7 @@ impl Queue {
         for idx in &mut self.shuffle_order {
             *idx = remap[*idx];
         }
+        self.bump_revision();
     }
 
     fn next_surviving_shuffled(&self, old_to_new: &[Option<usize>]) -> Option<usize> {
@@ -632,30 +736,6 @@ impl Queue {
         }
         self.shuffle_order = indices;
     }
-}
-
-fn shift_marked_up(order: &mut [usize], marks: &mut [bool]) -> bool {
-    let mut moved = false;
-    for idx in 1..order.len() {
-        if marks[idx] && !marks[idx - 1] {
-            order.swap(idx, idx - 1);
-            marks.swap(idx, idx - 1);
-            moved = true;
-        }
-    }
-    moved
-}
-
-fn shift_marked_down(order: &mut [usize], marks: &mut [bool]) -> bool {
-    let mut moved = false;
-    for idx in (0..order.len().saturating_sub(1)).rev() {
-        if marks[idx] && !marks[idx + 1] {
-            order.swap(idx, idx + 1);
-            marks.swap(idx, idx + 1);
-            moved = true;
-        }
-    }
-    moved
 }
 
 fn is_valid_permutation(order: &[usize], len: usize) -> bool {

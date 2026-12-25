@@ -3,14 +3,19 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Sender},
+    sync::mpsc::{self, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use meridian_files::{WriteOptions, write_whole};
 use serde::{Deserialize, Serialize};
 
 use super::RepeatMode;
+
+/// Coalesces bursts of background state saves into one atomic disk write while
+/// `save_sync` and `Drop` still flush immediately.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Serializable state persisted across restarts in `state.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -139,28 +144,70 @@ impl Drop for StateSaver {
     }
 }
 
+#[derive(Default)]
+struct SaverBatch {
+    latest: Option<PersistedState>,
+    flushers: Vec<mpsc::Sender<()>>,
+    shutdown: bool,
+}
+
+impl SaverBatch {
+    fn absorb(&mut self, msg: SaveCommand) {
+        match msg {
+            SaveCommand::Write(snapshot) => self.latest = Some(snapshot),
+            SaveCommand::Flush(done) => self.flushers.push(done),
+            SaveCommand::Shutdown => self.shutdown = true,
+        }
+    }
+
+    fn drain_ready(&mut self, rx: &mpsc::Receiver<SaveCommand>) {
+        while let Ok(next) = rx.try_recv() {
+            self.absorb(next);
+        }
+    }
+
+    fn needs_immediate_flush(&self) -> bool {
+        !self.flushers.is_empty() || self.shutdown
+    }
+}
+
 fn run_saver(path: &Path, rx: &mpsc::Receiver<SaveCommand>) {
     while let Ok(cmd) = rx.recv() {
-        let mut latest = None;
-        let mut flushers = Vec::new();
-        let mut shutdown = false;
+        let mut batch = SaverBatch::default();
+        batch.absorb(cmd);
+        batch.drain_ready(rx);
 
-        let mut absorb = |msg: SaveCommand| match msg {
-            SaveCommand::Write(snapshot) => latest = Some(snapshot),
-            SaveCommand::Flush(done) => flushers.push(done),
-            SaveCommand::Shutdown => shutdown = true,
-        };
-        absorb(cmd);
-        while let Ok(next) = rx.try_recv() {
-            absorb(next);
+        if batch.latest.is_some() && !batch.needs_immediate_flush() {
+            let deadline = Instant::now() + SAVE_DEBOUNCE;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(next) => {
+                        batch.absorb(next);
+                        if batch.needs_immediate_flush() {
+                            batch.drain_ready(rx);
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        batch.shutdown = true;
+                        break;
+                    }
+                }
+            }
         }
-        if let Some(snapshot) = latest {
+
+        if let Some(snapshot) = batch.latest {
             save_state(path, &snapshot);
         }
-        for done in flushers {
+        for done in batch.flushers {
             let _ = done.send(());
         }
-        if shutdown {
+        if batch.shutdown {
             break;
         }
     }

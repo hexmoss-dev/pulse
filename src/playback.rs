@@ -14,7 +14,7 @@ use std::{
 use meridian_toolkit::files;
 
 use crate::{
-    META_BATCH_SIZE, Message, Pulse, RESTART_THRESHOLD, SPECTRUM_TICK,
+    META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message, Pulse, RESTART_THRESHOLD, SPECTRUM_TICK,
     config::{self, Config, OpenMode},
     engine::EngineEvent,
     global_shortcuts::{
@@ -134,15 +134,17 @@ impl Pulse {
                     return;
                 }
             }
-            let mut chunk = Vec::with_capacity(META_BATCH_SIZE);
+            let mut batch_limit = META_BATCH_SIZE;
+            let mut chunk = Vec::with_capacity(batch_limit);
             for (id, path) in iter {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let meta = metadata::read_track_meta(&path, Some(&cache));
                 chunk.push((id, path, meta));
-                if chunk.len() >= META_BATCH_SIZE {
-                    let batch = std::mem::replace(&mut chunk, Vec::with_capacity(META_BATCH_SIZE));
+                if chunk.len() >= batch_limit {
+                    batch_limit = META_BULK_BATCH_SIZE;
+                    let batch = std::mem::replace(&mut chunk, Vec::with_capacity(batch_limit));
                     if !remote.send(Message::MetaBatch(batch)) {
                         return;
                     }
@@ -261,25 +263,32 @@ impl Pulse {
     pub(crate) fn apply_meta_batch(&mut self, batch: Vec<(u64, PathBuf, TrackMeta)>) -> bool {
         let current_id = self.queue.current().map(|item| item.id);
         let mut current_touched = false;
+        let mut any_changed = false;
         for (id, path, meta) in batch {
-            if current_id == Some(id) {
-                current_touched = true;
-            }
-            self.queue
-                .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
+            let meta_changed =
+                self.queue
+                    .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
+            any_changed |= meta_changed;
+            let mut cover_changed = false;
             if let Some(mut cover) = meta.cover {
                 let shared_bytes = self
                     .cover_blobs
                     .entry(cover.content_hash)
                     .or_insert_with(|| Arc::clone(&cover.bytes));
                 cover.bytes = Arc::clone(shared_bytes);
+                let prev_hash = self.covers.get(&path).map(|old| old.content_hash);
+                cover_changed = prev_hash != Some(cover.content_hash);
                 self.covers.insert(path, cover);
+                any_changed |= cover_changed;
+            }
+            if current_id == Some(id) && (meta_changed || cover_changed) {
+                current_touched = true;
             }
         }
         if current_touched {
             self.sync_mpris();
         }
-        current_touched || self.playlist_visible
+        any_changed && (current_touched || self.playlist_visible)
     }
 
     pub(crate) fn apply_engine_event(&mut self, event: EngineEvent) -> bool {

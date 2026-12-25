@@ -13,8 +13,8 @@ pub use self::deck::{placeholder_waveform_segments, waveform_segments};
 #[cfg(test)]
 pub use self::playlist::pressed_with;
 pub use self::playlist::{
-    PLAYLIST_DRAG, lifted_row, playlist_title, playlist_window_content, select_toggle,
-    selection_actions, track_row_key,
+    PLAYLIST_DRAG, TrackListCache, lifted_row, playlist_title, playlist_window_content,
+    select_toggle, selection_actions, track_row_key,
 };
 pub use self::preferences::preferences_dialog;
 use crate::{DropState, Message, Pulse, tr};

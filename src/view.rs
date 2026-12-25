@@ -2,7 +2,7 @@
 //! detached playlist window, the window menu, and the keyboard shortcuts both
 //! windows bind.
 
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 
 use meridian_toolkit::{prelude::*, toolbar_height};
 
@@ -11,23 +11,7 @@ use crate::{MIN_WINDOW_WIDTH, Message, Pulse, SEEK_SECONDS, VOLUME_STEP, config:
 pub(crate) const PLAYLIST_WINDOW: &str = "playlist";
 const PLAYLIST_WINDOW_SIZE: (u32, u32) = (400, 600);
 const UNDO_TOAST_TIMEOUT: Duration = Duration::from_secs(8);
-
-/// A documented shortcut: its name in Keyboard Shortcuts, its keys, and what they tell.
-struct Binding {
-    label: String,
-    keys: &'static [&'static str],
-    message: Message,
-}
-
-impl Binding {
-    fn new(label: String, keys: &'static [&'static str], message: Message) -> Self {
-        Self {
-            label,
-            keys,
-            message,
-        }
-    }
-}
+static SHORTCUT_SECTIONS: OnceLock<Vec<ShortcutSection>> = OnceLock::new();
 
 impl Pulse {
     fn main_page(&self, cx: &Context) -> Page<Message> {
@@ -199,134 +183,112 @@ fn cleared_toast_view(generation: Option<u64>, suspended: bool) -> Option<View<M
     Some(notice.key(("cleared-toast", generation)).into())
 }
 
-fn playback_bindings() -> Vec<Binding> {
-    vec![
-        Binding::new(
-            tr!("shortcut-play-pause"),
-            &["space"],
-            Message::TogglePlayPause,
-        ),
-        Binding::new(tr!("action-next"), &["<Control>Right"], Message::Next),
-        Binding::new(
-            tr!("action-previous"),
-            &["<Control>Left"],
-            Message::Previous,
-        ),
-        Binding::new(
-            tr!("shortcut-seek-forward"),
-            &["Right"],
-            Message::SeekBy(SEEK_SECONDS),
-        ),
-        Binding::new(
-            tr!("shortcut-seek-backward"),
-            &["Left"],
-            Message::SeekBy(-SEEK_SECONDS),
-        ),
-        Binding::new(
-            tr!("shortcut-volume-up"),
+fn playback_shortcuts() -> [(&'static [&'static str], Message); 11] {
+    [
+        (&["space"], Message::TogglePlayPause),
+        (&["<Control>Right"], Message::Next),
+        (&["<Control>Left"], Message::Previous),
+        (&["Right"], Message::SeekBy(SEEK_SECONDS)),
+        (&["Left"], Message::SeekBy(-SEEK_SECONDS)),
+        (
             &["equal", "plus", "KP_Add", "<Control>Up"],
             Message::AdjustVolume(VOLUME_STEP),
         ),
-        Binding::new(
-            tr!("shortcut-volume-down"),
+        (
             &["minus", "KP_Subtract", "<Control>Down"],
             Message::AdjustVolume(-VOLUME_STEP),
         ),
-        Binding::new(tr!("action-mute"), &["m"], Message::ToggleMute),
-        Binding::new(tr!("action-shuffle"), &["s"], Message::ToggleShuffle),
-        Binding::new(tr!("shortcut-cycle-repeat"), &["r"], Message::CycleRepeat),
-        Binding::new(
-            tr!("action-stop-after-current"),
-            &["<Control><Shift>s"],
-            Message::ToggleStopAfterCurrent,
-        ),
+        (&["m"], Message::ToggleMute),
+        (&["s"], Message::ToggleShuffle),
+        (&["r"], Message::CycleRepeat),
+        (&["<Control><Shift>s"], Message::ToggleStopAfterCurrent),
     ]
 }
 
-fn playlist_bindings() -> Vec<Binding> {
-    vec![
-        Binding::new(
-            tr!("action-open-files"),
-            &["<Control>o"],
-            Message::ChooseFiles { replace: true },
-        ),
-        Binding::new(
-            tr!("action-open-folder"),
+fn playlist_shortcuts() -> [(&'static [&'static str], Message); 11] {
+    [
+        (&["<Control>o"], Message::ChooseFiles { replace: true }),
+        (
             &["<Control><Shift>o"],
             Message::ChooseFolder { replace: true },
         ),
-        Binding::new(
-            tr!("shortcut-toggle-playlist"),
-            &["F8"],
-            Message::TogglePlaylist,
+        (&["F8"], Message::TogglePlaylist),
+        (&["Up"], Message::SelectAdjacent(-1)),
+        (&["Down"], Message::SelectAdjacent(1)),
+        (&["Return", "KP_Enter"], Message::PlaySelected),
+        (&["<Alt>Up"], Message::MoveSelectedTracks(-1)),
+        (&["<Alt>Down"], Message::MoveSelectedTracks(1)),
+        (&["Delete"], Message::RemoveSelectedTracks),
+        (&["<Control>l"], Message::ClearQueue),
+        (&["<Control>z"], Message::Undo),
+    ]
+}
+
+fn build_shortcut_sections() -> Vec<ShortcutSection> {
+    let playback_labels = [
+        tr!("shortcut-play-pause"),
+        tr!("action-next"),
+        tr!("action-previous"),
+        tr!("shortcut-seek-forward"),
+        tr!("shortcut-seek-backward"),
+        tr!("shortcut-volume-up"),
+        tr!("shortcut-volume-down"),
+        tr!("action-mute"),
+        tr!("action-shuffle"),
+        tr!("shortcut-cycle-repeat"),
+        tr!("action-stop-after-current"),
+    ];
+    let playlist_labels = [
+        tr!("action-open-files"),
+        tr!("action-open-folder"),
+        tr!("shortcut-toggle-playlist"),
+        tr!("shortcut-select-previous"),
+        tr!("shortcut-select-next"),
+        tr!("shortcut-play-selected"),
+        tr!("shortcut-move-selected-up"),
+        tr!("shortcut-move-selected-down"),
+        tr!("shortcut-remove-selected"),
+        tr!("action-clear-playlist"),
+        tr!("action-undo"),
+    ];
+    let section = |title: String,
+                   labels: [String; 11],
+                   specs: [(&'static [&'static str], Message); 11]| {
+        ShortcutSection {
+            title,
+            shortcuts: labels
+                .into_iter()
+                .zip(specs)
+                .map(|(label, (keys, _))| (label, keys.iter().map(|&key| key.to_owned()).collect()))
+                .collect(),
+        }
+    };
+    vec![
+        section(
+            tr!("shortcut-section-playback"),
+            playback_labels,
+            playback_shortcuts(),
         ),
-        Binding::new(
-            tr!("shortcut-select-previous"),
-            &["Up"],
-            Message::SelectAdjacent(-1),
+        section(
+            tr!("shortcut-section-playlist"),
+            playlist_labels,
+            playlist_shortcuts(),
         ),
-        Binding::new(
-            tr!("shortcut-select-next"),
-            &["Down"],
-            Message::SelectAdjacent(1),
-        ),
-        Binding::new(
-            tr!("shortcut-play-selected"),
-            &["Return", "KP_Enter"],
-            Message::PlaySelected,
-        ),
-        Binding::new(
-            tr!("shortcut-move-selected-up"),
-            &["<Alt>Up"],
-            Message::MoveSelectedTracks(-1),
-        ),
-        Binding::new(
-            tr!("shortcut-move-selected-down"),
-            &["<Alt>Down"],
-            Message::MoveSelectedTracks(1),
-        ),
-        Binding::new(
-            tr!("shortcut-remove-selected"),
-            &["Delete"],
-            Message::RemoveSelectedTracks,
-        ),
-        Binding::new(
-            tr!("action-clear-playlist"),
-            &["<Control>l"],
-            Message::ClearQueue,
-        ),
-        Binding::new(tr!("action-undo"), &["<Control>z"], Message::Undo),
     ]
 }
 
 fn shortcut_sections() -> Vec<ShortcutSection> {
-    let section = |title: String, bindings: Vec<Binding>| ShortcutSection {
-        title,
-        shortcuts: bindings
-            .into_iter()
-            .map(|binding| {
-                let keys = binding.keys.iter().map(|&key| key.to_owned()).collect();
-                (binding.label, keys)
-            })
-            .collect(),
-    };
-    vec![
-        section(tr!("shortcut-section-playback"), playback_bindings()),
-        section(tr!("shortcut-section-playlist"), playlist_bindings()),
-    ]
+    SHORTCUT_SECTIONS
+        .get_or_init(build_shortcut_sections)
+        .clone()
 }
 
-fn bind_shortcuts(body: Body<Message>, selecting: bool) -> Body<Message> {
-    let body = playback_bindings()
-        .into_iter()
-        .chain(playlist_bindings())
-        .flat_map(|binding| {
-            binding
-                .keys
-                .iter()
-                .map(move |&key| (key, binding.message.clone()))
-        })
-        .fold(body, |body, (key, message)| body.shortcut(key, message));
+fn bind_shortcuts(mut body: Body<Message>, selecting: bool) -> Body<Message> {
+    for (keys, message) in playback_shortcuts().into_iter().chain(playlist_shortcuts()) {
+        for &key in keys {
+            body = body.shortcut(key, message.clone());
+        }
+    }
     body.when(selecting, |body| {
         body.shortcut("Escape", Message::SetSelecting(false))
     })

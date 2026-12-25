@@ -21,8 +21,8 @@ mod view;
 mod waveform;
 
 use std::{
-    cell::Cell,
-    collections::{HashMap, VecDeque},
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::ExitCode,
     sync::{Arc, atomic::AtomicBool},
@@ -54,6 +54,8 @@ pub(crate) const DEFAULT_WINDOW_SIZE: (u32, u32) = (480, 720);
 /// Narrowest main window: the transport row and the stacked volume slider fit.
 pub(crate) const MIN_WINDOW_WIDTH: u32 = 360;
 pub(crate) const META_BATCH_SIZE: usize = 16;
+/// Larger batch size once the first visible screenful of tracks has metadata.
+pub(crate) const META_BULK_BATCH_SIZE: usize = 64;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -68,9 +70,11 @@ fn main() -> ExitCode {
     let settings = config::app_settings();
     let initial_config = config::load(&settings);
     let state_file = default_state_file();
+    let initial_state = queue::load_state(&state_file);
     // A docked playlist opens at its remembered height; the deck alone opens
     // at the height it takes.
-    let initial_height = queue::load_state(&state_file)
+    let initial_height = initial_state
+        .as_ref()
         .filter(|saved| saved.playlist_visible && !saved.playlist_detached)
         .map_or(0, |saved| {
             saved.expanded_height.unwrap_or(DEFAULT_WINDOW_SIZE.1)
@@ -99,7 +103,15 @@ fn main() -> ExitCode {
         .about(about)
         .keep_in_background(initial_config.keep_in_background)
         .on_arguments_in(cli::parse_arguments)
-        .run(move |sender| Pulse::new(sender, settings, state_file, default_cache_dir()))
+        .run(move |sender| {
+            Pulse::new(
+                sender,
+                settings,
+                state_file,
+                initial_state,
+                default_cache_dir(),
+            )
+        })
 }
 
 #[derive(Clone)]
@@ -207,14 +219,16 @@ pub struct Pulse {
     pub(crate) mpris: MprisService,
     global_shortcuts: GlobalShortcutsService,
     pub(crate) global_shortcuts_state: GlobalShortcutsState,
-    state_file: PathBuf,
     state_saver: StateSaver,
     pub(crate) cache_dir: PathBuf,
     pub(crate) queue: Queue,
     pub(crate) undo_stack: VecDeque<QueueSnapshot>,
     pub(crate) selected_ids: Vec<u64>,
+    pub(crate) selected_set: HashSet<u64>,
+    pub(crate) selection_rev: u64,
     pub(crate) selection_anchor: Option<u64>,
     pub(crate) selecting: bool,
+    pub(crate) track_list_cache: RefCell<Option<ui::TrackListCache>>,
     pub(crate) stop_after_current: bool,
     pub(crate) spectrum_handle: LevelsHandle,
     pub(crate) spectrum: SpectrumAnalyzer,
@@ -260,6 +274,7 @@ impl Pulse {
         sender: Sender<Message>,
         settings: Settings,
         state_file: PathBuf,
+        initial_state: Option<PersistedState>,
         cache_dir: PathBuf,
     ) -> Self {
         let engine_sender = sender.remote();
@@ -274,15 +289,15 @@ impl Pulse {
         let global_shortcuts = GlobalShortcutsService::start(move |event| {
             let _ = shortcuts_sender.send(Message::GlobalShortcuts(event));
         });
-        let state_saver = StateSaver::background(state_file.clone());
+        let state_saver = StateSaver::background(state_file);
         Self::with_backends(
             sender,
             settings,
             engine,
             mpris,
             global_shortcuts,
-            state_file,
             state_saver,
+            initial_state,
             cache_dir,
         )
     }
@@ -312,15 +327,16 @@ impl Pulse {
         state_file: PathBuf,
         cache_dir: PathBuf,
     ) -> Self {
-        let state_saver = StateSaver::inline(state_file.clone());
+        let initial_state = queue::load_state(&state_file);
+        let state_saver = StateSaver::inline(state_file);
         Self::with_backends(
             sender,
             settings,
             AudioEngine::headless(),
             MprisService::disabled(),
             GlobalShortcutsService::disabled(),
-            state_file,
             state_saver,
+            initial_state,
             cache_dir,
         )
     }
@@ -335,8 +351,8 @@ impl Pulse {
         engine: AudioEngine,
         mpris: MprisService,
         global_shortcuts: GlobalShortcutsService,
-        state_file: PathBuf,
         state_saver: StateSaver,
+        initial_state: Option<PersistedState>,
         cache_dir: PathBuf,
     ) -> Self {
         let initial_config = config::load(&settings);
@@ -349,14 +365,16 @@ impl Pulse {
             mpris,
             global_shortcuts,
             global_shortcuts_state: GlobalShortcutsState::default(),
-            state_file,
             state_saver,
             cache_dir,
             queue: Queue::new(),
             undo_stack: VecDeque::new(),
             selected_ids: Vec::new(),
+            selected_set: HashSet::new(),
+            selection_rev: 0,
             selection_anchor: None,
             selecting: false,
+            track_list_cache: RefCell::new(None),
             stop_after_current: false,
             spectrum_handle: LevelsHandle::new(SPECTRUM_BARS),
             spectrum: SpectrumAnalyzer::new(),
@@ -396,7 +414,7 @@ impl Pulse {
             #[cfg(test)]
             test_places: HashMap::new(),
         };
-        pulse.restore_persisted();
+        pulse.restore_persisted(initial_state);
         pulse
     }
 
@@ -409,7 +427,7 @@ impl Pulse {
     }
 
     pub(crate) fn is_selected(&self, id: u64) -> bool {
-        self.selected_ids.contains(&id)
+        self.selected_set.contains(&id)
     }
 
     pub(crate) fn selected_ids(&self) -> &[u64] {
@@ -472,8 +490,8 @@ impl Pulse {
         }
     }
 
-    fn restore_persisted(&mut self) {
-        let Some(saved) = queue::load_state(&self.state_file) else {
+    fn restore_persisted(&mut self, saved: Option<PersistedState>) {
+        let Some(saved) = saved else {
             return;
         };
         self.volume = if saved.volume.is_finite() {

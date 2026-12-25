@@ -382,3 +382,144 @@ fn undo_snapshot_restores_order_and_matches_active_track_by_path() {
     assert_eq!(queue.current_index(), Some(0));
     assert_shuffle_valid(&queue);
 }
+
+#[test]
+fn shift_ids_by_matches_step_by_step_reference_across_large_deltas() {
+    fn reference_shift(items: &[u64], selected: &[u64], delta: isize) -> Vec<u64> {
+        let mut order = items.to_vec();
+        let set: HashSet<u64> = selected.iter().copied().collect();
+        let mut marks: Vec<bool> = order.iter().map(|id| set.contains(id)).collect();
+        let steps = delta.unsigned_abs().min(order.len());
+        for _ in 0..steps {
+            let mut moved = false;
+            if delta < 0 {
+                for idx in 1..order.len() {
+                    if marks[idx] && !marks[idx - 1] {
+                        order.swap(idx, idx - 1);
+                        marks.swap(idx, idx - 1);
+                        moved = true;
+                    }
+                }
+            } else {
+                for idx in (0..order.len().saturating_sub(1)).rev() {
+                    if marks[idx] && !marks[idx + 1] {
+                        order.swap(idx, idx + 1);
+                        marks.swap(idx, idx + 1);
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        order
+    }
+
+    let names: Vec<PathBuf> = (0..12)
+        .map(|i| PathBuf::from(format!("{i:02}.flac")))
+        .collect();
+    for selection_pattern in [
+        vec![0, 1],
+        vec![1, 4, 7, 10],
+        vec![3, 4, 5],
+        vec![0, 5, 11],
+        (0..12).collect::<Vec<_>>(),
+    ] {
+        for delta in [-100_isize, -5, -2, -1, 0, 1, 2, 5, 100] {
+            let mut queue = Queue::new();
+            let ids = queue.append(names.clone());
+            queue.select_id(ids[5]);
+            queue.set_shuffle_with_seed(true, 17);
+            let shuffle_before = shuffled_track_ids(&queue);
+            let selected: Vec<u64> = selection_pattern.iter().map(|&i| ids[i]).collect();
+
+            let expected = reference_shift(&ids, &selected, delta);
+            let changed = queue.shift_ids_by(&selected, delta);
+            assert_eq!(changed, expected != ids);
+            assert_eq!(queue.ids(), expected.as_slice());
+            assert_eq!(queue.current().map(|item| item.id), Some(ids[5]));
+            assert_shuffle_valid(&queue);
+            assert_eq!(shuffled_track_ids(&queue), shuffle_before);
+            for (idx, &id) in queue.ids().iter().enumerate() {
+                assert_eq!(queue.index_of(id), Some(idx));
+            }
+        }
+    }
+}
+
+#[test]
+fn index_of_ids_and_revision_stay_consistent_across_mutations() {
+    let mut queue = Queue::new();
+    let rev0 = queue.revision();
+    let ids = queue.append(paths(&["a.flac", "b.flac", "c.flac", "d.flac"]));
+    assert_eq!(queue.ids(), ids.as_slice());
+    assert_ne!(queue.revision(), rev0);
+
+    // Updating metadata with new values bumps revision; repeating identical values does not.
+    let rev_before_meta = queue.revision();
+    assert!(queue.update_meta(
+        ids[1],
+        "Beta".to_owned(),
+        Some("Artist".to_owned()),
+        None,
+        Some(Duration::from_secs(90)),
+    ));
+    let rev_after_meta = queue.revision();
+    assert_ne!(rev_after_meta, rev_before_meta);
+    assert!(!queue.update_meta(
+        ids[1],
+        "Beta".to_owned(),
+        Some("Artist".to_owned()),
+        None,
+        Some(Duration::from_secs(90)),
+    ));
+    assert_eq!(queue.revision(), rev_after_meta);
+
+    assert!(queue.move_item(0, 3));
+    assert_eq!(queue.index_of(ids[0]), Some(3));
+    assert_eq!(queue.ids(), &[ids[1], ids[2], ids[3], ids[0]]);
+
+    assert!(!queue.remove_ids(&[ids[2]]));
+    assert_eq!(queue.index_of(ids[2]), None);
+    assert_eq!(queue.index_of(ids[0]), Some(2));
+    assert_eq!(queue.ids(), &[ids[1], ids[3], ids[0]]);
+}
+
+#[test]
+fn background_state_saver_flushes_immediately_on_sync_and_on_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("coalesced-state.json");
+    {
+        let saver = StateSaver::background(state_file.clone());
+        for step in 1..=20_u32 {
+            saver.save(PersistedState {
+                volume: (step as f32) / 20.0,
+                ..PersistedState::default()
+            });
+        }
+        let start = std::time::Instant::now();
+        saver.save_sync(PersistedState {
+            volume: 0.42,
+            muted: true,
+            ..PersistedState::default()
+        });
+        assert!(
+            start.elapsed() < Duration::from_millis(120),
+            "save_sync must flush without waiting for the debounce window"
+        );
+        let synced = load_state(&state_file).expect("save_sync persisted state");
+        assert!((synced.volume - 0.42).abs() < 1e-4);
+        assert!(synced.muted);
+
+        // Queue a debounced write and drop immediately: Drop must flush before exit.
+        saver.save(PersistedState {
+            volume: 0.77,
+            muted: false,
+            ..PersistedState::default()
+        });
+    }
+    let flushed_on_drop = load_state(&state_file).expect("Drop flushed pending debounced save");
+    assert!((flushed_on_drop.volume - 0.77).abs() < 1e-4);
+    assert!(!flushed_on_drop.muted);
+}
