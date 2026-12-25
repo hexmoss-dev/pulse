@@ -20,6 +20,9 @@ updates:
     commit-message:
       prefix: build
     ignore:
+      # blocking 1.7.0 gates idle worker exit on thread_count > thread_limit, keeping idle threads waking at 2 Hz.
+      - dependency-name: blocking
+        versions: ["=1.7.0"]
       # meridian-media 0.5 depends on symphonia 0.5 and exposes its types.
       - dependency-name: symphonia
         versions: [">=0.6"]
