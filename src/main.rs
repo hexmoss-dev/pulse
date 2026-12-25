@@ -20,6 +20,8 @@ mod ui;
 mod view;
 mod waveform;
 
+#[cfg(test)]
+use std::rc::Rc;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -241,6 +243,8 @@ pub enum Message {
     Quit,
     #[cfg(test)]
     TestPlaced(&'static str, Placed),
+    #[cfg(test)]
+    TestRowPlaced(u64, Placed),
 }
 
 #[expect(
@@ -306,6 +310,10 @@ pub struct Pulse {
     pub(crate) suspended: bool,
     #[cfg(test)]
     pub(crate) test_places: HashMap<&'static str, Placed>,
+    #[cfg(test)]
+    pub(crate) test_row_places: RefCell<HashMap<u64, Placed>>,
+    #[cfg(test)]
+    pub(crate) test_rows_built: Rc<Cell<usize>>,
     #[cfg(test)]
     pub(crate) test_resize_count: Cell<usize>,
 }
@@ -457,6 +465,10 @@ impl Pulse {
             suspended: false,
             #[cfg(test)]
             test_places: HashMap::new(),
+            #[cfg(test)]
+            test_row_places: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            test_rows_built: Rc::new(Cell::new(0)),
             #[cfg(test)]
             test_resize_count: Cell::new(0),
         };
@@ -830,6 +842,11 @@ impl Pulse {
             #[cfg(test)]
             Message::TestPlaced(name, placed) => {
                 self.test_places.insert(name, placed);
+                false
+            }
+            #[cfg(test)]
+            Message::TestRowPlaced(id, placed) => {
+                self.test_row_places.borrow_mut().insert(id, placed);
                 false
             }
             _ => false,

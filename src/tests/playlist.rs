@@ -1,0 +1,351 @@
+use std::path::Path;
+
+use meridian_toolkit::{Modifiers, Placed, row_height, testing::AppDriver};
+
+use super::{new_driver_sized, queued_ids};
+use crate::{Message, OpenOrigin, Pulse, ui};
+
+fn large_docked_playlist(dir: &Path, count: usize) -> (AppDriver<Pulse>, Vec<u64>) {
+    let paths: Vec<_> = (1..=count)
+        .map(|i| dir.join(format!("{i:04}-track.wav")))
+        .collect();
+    let mut driver = new_driver_sized(dir, 360.0, 720.0);
+    driver.send(Message::CollectedPaths {
+        generation: 0,
+        paths,
+        replace: true,
+        origin: OpenOrigin::External,
+    });
+    driver.run_until("large queue loaded", |d| d.with(|p| p.queue.len() == count));
+    driver.with(|p| {
+        p.test_rows_built.set(0);
+        p.test_row_places.borrow_mut().clear();
+    });
+    driver.shortcut("F8");
+    driver.settle();
+    let ids = queued_ids(&driver);
+    (driver, ids)
+}
+
+fn row_place(driver: &AppDriver<Pulse>, id: u64) -> Placed {
+    driver
+        .with(|p| p.test_row_places.borrow().get(&id).copied())
+        .unwrap_or_else(|| panic!("row {id} was not laid out"))
+}
+
+fn handle_x(row: Placed, choosing: bool) -> f32 {
+    let check = if choosing { 28.0 } else { 0.0 };
+    row.x + 20.0 + check
+}
+
+#[test]
+fn virtualized_large_playlist_materializes_only_visible_rows_and_tracks_scrolling() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 600);
+
+    let initial_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        initial_built > 0 && initial_built < 40,
+        "expected virtualized 600-track playlist to build only visible rows, built {initial_built}"
+    );
+    assert!(driver.shows("0002-track"));
+    assert!(
+        !driver.shows("0500-track"),
+        "off-screen track 500 must not be materialized"
+    );
+
+    let first_row = row_place(&driver, ids[0]);
+    assert!(
+        (first_row.height - row_height()).abs() <= 4.0,
+        "track row height {} drifted from row_height() {}",
+        first_row.height,
+        row_height()
+    );
+
+    // Deep scroll materializes rows far down the 600-track queue without building all 600.
+    driver.with(|p| {
+        p.test_rows_built.set(0);
+        p.test_row_places.borrow_mut().clear();
+    });
+    driver.scroll_in("0002-track", 10_000.0);
+    let scroll_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        scroll_built > 0 && scroll_built < 40,
+        "deep scroll must materialize only the visible window, built {scroll_built}"
+    );
+    assert!(
+        !driver.shows("0002-track"),
+        "non-current early row 0002-track must unmaterialize after deep scroll"
+    );
+    let deep_visible = driver.with(|p| {
+        p.test_row_places
+            .borrow()
+            .keys()
+            .filter_map(|&id| p.queue.index_of(id))
+            .any(|idx| idx > 150)
+    });
+    assert!(
+        deep_visible,
+        "deep scroll must materialize tracks past index 150"
+    );
+
+    // Detaching the 600-track playlist stays virtualized in the separate window too.
+    driver.with(|p| p.test_rows_built.set(0));
+    driver.press("Detach Playlist");
+    let detached_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        detached_built < 40,
+        "detached 600-track playlist must remain virtualized, built {detached_built}"
+    );
+}
+
+#[test]
+fn virtualized_large_playlist_handles_selection_and_select_tracks_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 600);
+
+    driver.with(|p| p.test_rows_built.set(0));
+    let third_row = row_place(&driver, ids[2]);
+    driver.click_at(
+        third_row.x + third_row.width / 2.0,
+        third_row.y + third_row.height / 2.0,
+    );
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[2]]);
+    driver.send(ui::pressed_with(
+        ids[0],
+        Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+    ));
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[0], ids[2]]);
+    driver.send(ui::pressed_with(
+        ids[3],
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    ));
+    assert_eq!(
+        driver.with(|p| p.selected_ids().to_vec()),
+        [ids[0], ids[1], ids[2], ids[3]]
+    );
+
+    let second_row = row_place(&driver, ids[1]);
+    driver.click_at(
+        second_row.x + second_row.width / 2.0,
+        second_row.y + second_row.height / 2.0,
+    );
+    driver.click_at(
+        second_row.x + second_row.width / 2.0,
+        second_row.y + second_row.height / 2.0,
+    );
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.id)),
+        Some(ids[1])
+    );
+    let interaction_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        interaction_built < 120,
+        "selection and play clicks should stay virtualized, built {interaction_built}"
+    );
+
+    driver.with(|p| p.test_rows_built.set(0));
+    driver.press("Select Tracks");
+    assert!(driver.shows("Done"));
+    let selecting_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        selecting_built > 0 && selecting_built < 40,
+        "Select Tracks mode must remain virtualized, built {selecting_built}"
+    );
+    driver.press("Done");
+    assert!(!driver.with(|p| p.selecting));
+}
+
+#[test]
+fn virtualized_large_playlist_supports_single_and_multi_row_block_drag_reorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 600);
+
+    // Single-row drag at top of 600-track queue.
+    driver.with(|p| p.test_rows_built.set(0));
+    let first_row = row_place(&driver, ids[0]);
+    let third_row = row_place(&driver, ids[2]);
+    let grab_x = handle_x(first_row, false);
+    driver.pointer_move(grab_x, first_row.y + first_row.height / 2.0);
+    driver.pointer_down(grab_x, first_row.y + first_row.height / 2.0);
+    driver.pointer_move(grab_x, first_row.y + first_row.height / 2.0 + 12.0);
+    assert_eq!(driver.with(|p| p.reorder.dragging().copied()), Some(ids[0]));
+    driver.pointer_move(grab_x, third_row.y + third_row.height * 0.75);
+    driver.pointer_up();
+    assert_eq!(
+        &queued_ids(&driver)[..4],
+        &[ids[1], ids[2], ids[0], ids[3]],
+        "single-row drag in 600-track virtualized list should move row 0 after row 2"
+    );
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.id)),
+        Some(ids[0])
+    );
+    let single_drag_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        single_drag_built < 120,
+        "single-row drag must never materialize full 600-row list, built {single_drag_built}"
+    );
+
+    // Multi-row block drag in Select Tracks mode.
+    driver.press("Select Tracks");
+    driver.send(Message::ToggleTrackSelected(ids[1]));
+    driver.send(Message::ToggleTrackSelected(ids[0]));
+    driver.with(|p| p.test_rows_built.set(0));
+    let sel_first = row_place(&driver, ids[1]);
+    let slot_after_id4 = row_place(&driver, ids[3]);
+    let choosing_x = handle_x(sel_first, true);
+    driver.pointer_move(choosing_x, sel_first.y + sel_first.height / 2.0);
+    driver.pointer_down(choosing_x, sel_first.y + sel_first.height / 2.0);
+    driver.pointer_move(choosing_x, sel_first.y + sel_first.height / 2.0 + 12.0);
+    assert_eq!(
+        driver.with(|p| p.reorder.dragging_items().to_vec()),
+        [ids[1], ids[0]]
+    );
+    driver.pointer_move(choosing_x, slot_after_id4.y + slot_after_id4.height * 0.5);
+    driver.pointer_up();
+    assert_eq!(
+        &queued_ids(&driver)[..5],
+        &[ids[2], ids[3], ids[4], ids[1], ids[0]],
+        "multi-row block drag must move selected rows contiguously"
+    );
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[1], ids[0]]);
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.id)),
+        Some(ids[0])
+    );
+    let multi_drag_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        multi_drag_built < 120,
+        "multi-row drag must stay virtualized, built {multi_drag_built}"
+    );
+}
+
+#[test]
+fn virtualized_large_playlist_supports_deep_scroll_drag_reorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _ids) = large_docked_playlist(dir.path(), 600);
+
+    driver.with(|p| {
+        p.test_rows_built.set(0);
+        p.test_row_places.borrow_mut().clear();
+    });
+    driver.scroll(10_000.0);
+    let deck_bottom = driver.with(|p| {
+        let deck = p.test_places["deck"];
+        deck.y + deck.height
+    });
+    let visible_id = driver.with(|p| {
+        let places = p.test_row_places.borrow();
+        p.queue
+            .ids()
+            .iter()
+            .copied()
+            .find(|id| {
+                places.get(id).is_some_and(|at| {
+                    let mid = at.y + at.height / 2.0;
+                    mid > deck_bottom + 72.0 && mid < 560.0
+                })
+            })
+            .expect("visible row after deep scroll")
+    });
+    let from_idx = driver.with(|p| p.queue.index_of(visible_id).expect("from idx"));
+    assert!(
+        from_idx > 150,
+        "expected deep-scrolled visible row > 150, got {from_idx}"
+    );
+    let target_id = driver.with(|p| p.queue.ids()[from_idx + 2]);
+    let from_place = row_place(&driver, visible_id);
+    let target_place = row_place(&driver, target_id);
+    let grab_x = handle_x(from_place, false);
+    driver.pointer_move(grab_x, from_place.y + from_place.height / 2.0);
+    driver.pointer_down(grab_x, from_place.y + from_place.height / 2.0);
+    driver.pointer_move(grab_x, from_place.y + from_place.height / 2.0 + 12.0);
+    assert_eq!(
+        driver.with(|p| p.reorder.dragging().copied()),
+        Some(visible_id),
+        "deep-scroll handle grab must hit exact row {visible_id}"
+    );
+    driver.pointer_move(grab_x, target_place.y + target_place.height * 0.75);
+    driver.pointer_up();
+
+    let new_from = driver.with(|p| p.queue.index_of(visible_id).expect("new from"));
+    let new_to = driver.with(|p| p.queue.index_of(target_id).expect("new to"));
+    assert!(
+        new_from > new_to,
+        "deep-scrolled row {visible_id} (now {new_from}) should land below {target_id} (now {new_to})"
+    );
+    let deep_drag_built = driver.with(|p| p.test_rows_built.get());
+    assert!(
+        deep_drag_built < 160,
+        "deep scroll + drag must stay virtualized, built {deep_drag_built}"
+    );
+}
+
+#[test]
+fn virtualized_playlist_preserves_focus_and_selection_without_cloning_items_on_track_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 500);
+
+    // Switching active tracks keeps queue.revision() steady so the memoized item vector is reused.
+    let rev_before = driver.with(|p| p.queue.revision());
+    driver.send(Message::SelectTrack(ids[3]));
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.id)),
+        Some(ids[3])
+    );
+    driver.send(Message::Next);
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.id)),
+        Some(ids[4])
+    );
+    driver.send(Message::Previous);
+    assert_eq!(
+        driver.with(|p| p.queue.current().map(|item| item.id)),
+        Some(ids[3])
+    );
+    assert_eq!(
+        driver.with(|p| p.queue.revision()),
+        rev_before,
+        "track cursor changes must not bump queue item revision"
+    );
+
+    // Keyboard focus and selection stay intact across reorders in virtualized Select Tracks mode.
+    driver.press("Select Tracks");
+    driver.send(Message::ToggleTrackSelected(ids[1]));
+    driver.send(Message::ToggleTrackSelected(ids[3]));
+    driver.focus("0002-track");
+    assert_eq!(driver.focused().as_deref(), Some("0002-track"));
+
+    driver.send(Message::MoveTrack(ids[1], -1));
+    assert_eq!(&queued_ids(&driver)[..4], &[ids[1], ids[0], ids[2], ids[3]]);
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[1], ids[3]]);
+    assert_eq!(
+        driver.focused().as_deref(),
+        Some("0002-track"),
+        "focus must remain on 0002-track after reordering inside lazy_card"
+    );
+
+    // Drag-reordering another row preserves focus on 0002-track and visual selection order.
+    let moved_row = row_place(&driver, ids[2]);
+    let before_row = row_place(&driver, ids[0]);
+    let grab_x = handle_x(moved_row, true);
+    driver.pointer_move(grab_x, moved_row.y + moved_row.height / 2.0);
+    driver.pointer_down(grab_x, moved_row.y + moved_row.height / 2.0);
+    driver.pointer_move(grab_x, moved_row.y + moved_row.height / 2.0 - 12.0);
+    driver.pointer_move(grab_x, before_row.y + before_row.height * 0.25);
+    driver.pointer_up();
+    assert_eq!(&queued_ids(&driver)[..4], &[ids[1], ids[2], ids[0], ids[3]]);
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[1], ids[3]]);
+    assert_eq!(
+        driver.focused().as_deref(),
+        Some("0002-track"),
+        "focus must survive pointer drag reorder of a sibling row"
+    );
+}
