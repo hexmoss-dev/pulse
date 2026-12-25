@@ -306,6 +306,8 @@ pub struct Pulse {
     pub(crate) suspended: bool,
     #[cfg(test)]
     pub(crate) test_places: HashMap<&'static str, Placed>,
+    #[cfg(test)]
+    pub(crate) test_resize_count: Cell<usize>,
 }
 
 impl Pulse {
@@ -455,6 +457,8 @@ impl Pulse {
             suspended: false,
             #[cfg(test)]
             test_places: HashMap::new(),
+            #[cfg(test)]
+            test_resize_count: Cell::new(0),
         };
         pulse.restore_persisted(initial_state);
         pulse

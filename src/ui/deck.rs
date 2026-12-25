@@ -16,8 +16,10 @@ use crate::{
 const COVER_SIDE: f32 = 60.0;
 const COVER_RADIUS: f32 = 12.0;
 const COVER_ICON: f32 = 28.0;
-const SPECTRUM_HEIGHT: f32 = 36.0;
-const WAVEFORM_HEIGHT: f32 = 44.0;
+const SUBTITLE_ROW_HEIGHT: f32 = 20.0;
+const SPECTRUM_HEIGHT: f32 = 24.0;
+const WAVEFORM_HEIGHT: f32 = 28.0;
+const AUDIO_GRAPH_SPACING: f32 = 4.0;
 /// Narrower windows stack the volume row under the transport row: side by
 /// side they take six buttons, the gap between them, the shortest slider, and
 /// the deck's sides.
@@ -103,28 +105,41 @@ fn now_playing(pulse: &Pulse, track: &QueueItem) -> View<Message> {
         (None, None) => tr!("unknown-artist"),
     };
     let armed = pulse.stop_after_current.then(|| {
-        badge(tr!("stop-after-badge"), BadgeKind::Accent).align(Align::Start, Align::Center)
+        let pill =
+            badge(tr!("stop-after-badge"), BadgeKind::Accent).align(Align::End, Align::Center);
+        #[cfg(test)]
+        let pill = pill.on_placed(|at| Message::TestPlaced("stop-after-badge", at));
+        pill
     });
-    row![
+    let subtitle_row = row![
+        label(subtitle)
+            .opacity(style::DIM)
+            .ellipsize()
+            .expand_width()
+            .align(Align::Start, Align::Center),
+        ..armed,
+    ]
+    .spacing(8.0)
+    .min_size(0.0, SUBTITLE_ROW_HEIGHT)
+    .align(Align::Fill, Align::Center);
+    let now_playing = row![
         cover_card(pulse),
         col![
             label(track.title.clone())
                 .font(Font::HEADING)
                 .ellipsize()
                 .align(Align::Start, Align::Center),
-            label(subtitle)
-                .opacity(style::DIM)
-                .ellipsize()
-                .align(Align::Start, Align::Center),
-            ..armed,
+            subtitle_row,
         ]
         .spacing(4.0)
         .expand_width()
         .align(Align::Fill, Align::Center),
     ]
     .spacing(12.0)
-    .align(Align::Fill, Align::Center)
-    .into()
+    .align(Align::Fill, Align::Center);
+    #[cfg(test)]
+    let now_playing = now_playing.on_placed(|at| Message::TestPlaced("now-playing", at));
+    now_playing.into()
 }
 
 fn cover_card(pulse: &Pulse) -> View<Message> {
@@ -164,6 +179,8 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
         .no_track()
         .min_size(0.0, SPECTRUM_HEIGHT)
         .accessible_name(tr!("spectrum-accessible-name"));
+    #[cfg(test)]
+    let spectrum = spectrum.on_placed(|at| Message::TestPlaced("spectrum", at));
     let times = row![
         label(format_duration(position))
             .font(Font::SMALL.tabular())
@@ -174,14 +191,16 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
             .opacity(style::DIM),
     ]
     .align(Align::Fill, Align::Center);
-    col![
+    let graph = col![
         spectrum,
         waveform_seek_bar(pulse.current_waveform_segments(), progress, duration),
         times,
     ]
-    .spacing(6.0)
-    .align(Align::Fill, Align::Center)
-    .into()
+    .spacing(AUDIO_GRAPH_SPACING)
+    .align(Align::Fill, Align::Center);
+    #[cfg(test)]
+    let graph = graph.on_placed(|at| Message::TestPlaced("audio-graph", at));
+    graph.into()
 }
 
 /// Precomputes normalized vertical bar segments for a track's waveform bins.

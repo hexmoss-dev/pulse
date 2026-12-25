@@ -1,10 +1,15 @@
-use meridian_toolkit::{DragData, DropData, DropEvent, DropPhase, WindowGeometry, WindowState};
+use std::time::Duration;
+
+use meridian_toolkit::{
+    CheckState, DragData, DropData, DropEvent, DropPhase, WindowGeometry, WindowState,
+};
 
 use super::{docked_playlist, new_driver, new_driver_sized, queued_ids, write_wav};
 use crate::{
     DEFAULT_WINDOW_SIZE, DropState, MIN_WINDOW_WIDTH, Message, Pulse,
     config::OpenMode,
     global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsStatus},
+    metadata::TrackMeta,
     queue, ui,
 };
 
@@ -661,4 +666,143 @@ fn detached_playlist_window_remains_resizable_and_maximizable() {
     driver.sender().resize_window(PLAYLIST_WINDOW, 200, 100);
     driver.settle();
     assert_eq!(driver.surface_size(PLAYLIST_WINDOW), Some((360.0, 280.0)));
+}
+
+fn assert_steady_deck(
+    driver: &meridian_toolkit::testing::AppDriver<Pulse>,
+    deck_before: f32,
+    window_before: (f32, f32),
+    resizes_before: usize,
+) {
+    let deck_after = driver.with(|p| p.deck_height).expect("deck measured");
+    assert_eq!(
+        deck_after.to_bits(),
+        deck_before.to_bits(),
+        "deck height changed from {deck_before} to {deck_after}"
+    );
+    assert_eq!(
+        driver.with(|p| p.test_resize_count.get()),
+        resizes_before,
+        "unexpected Sender::resize call"
+    );
+    assert_eq!(driver.window_size(), Some(window_before));
+}
+
+#[test]
+fn stop_after_current_keeps_deck_height_constant_without_resizing_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-steady.wav", 2);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track.clone()],
+        replace: true,
+    });
+    driver.run_until("compact track deck laid out", |d| {
+        d.with(|p| p.queue.len() == 1 && p.test_places.contains_key("now-playing"))
+            && (window_height(d) - compact_height(d)).abs() <= 1.0
+    });
+
+    let deck_before = driver.with(|p| p.deck_height).expect("deck measured");
+    let window_before = driver.window_size().expect("main window open");
+    let resizes_before = driver.with(|p| p.test_resize_count.get());
+    assert!((driver.with(|p| p.test_places["now-playing"].height) - 60.0).abs() <= 0.5);
+    assert_eq!(
+        driver.check_state("Stop After Current Track"),
+        Some(CheckState::Unchecked)
+    );
+    assert!(!driver.shows("Stops After This Track"));
+
+    driver.press("Stop After Current Track");
+    assert!(driver.with(|p| p.stop_after_current));
+    assert_eq!(
+        driver.check_state("Stop After Current Track"),
+        Some(CheckState::Checked)
+    );
+    assert!(driver.shows("Stops After This Track"));
+    assert_steady_deck(&driver, deck_before, window_before, resizes_before);
+    let now_after = driver.with(|p| p.test_places["now-playing"]);
+    let badge = driver.with(|p| p.test_places["stop-after-badge"]);
+    assert!((now_after.height - 60.0).abs() <= 0.5);
+    assert!(
+        badge.x >= now_after.x
+            && badge.x + badge.width <= now_after.x + now_after.width + 0.5
+            && badge.y >= now_after.y
+            && badge.y + badge.height <= now_after.y + now_after.height + 0.5,
+        "stop-after badge {badge:?} overflowed now_playing {now_after:?}"
+    );
+
+    let id = driver.with(|p| p.queue.items()[0].id);
+    driver.send(Message::MetaBatch(vec![(
+        id,
+        track,
+        TrackMeta {
+            title: "Symphony No 9 in D Minor Op 125 Movement IV Presto Allegro Assai".to_owned(),
+            artist: Some("Philharmonic Orchestra of Very Long Names".to_owned()),
+            album: Some("Complete Live Remastered Anthology".to_owned()),
+            duration: Some(Duration::from_secs(2)),
+            cover: None,
+        },
+    )]));
+    assert_steady_deck(&driver, deck_before, window_before, resizes_before);
+
+    driver.press("Stop After Current Track");
+    assert!(!driver.with(|p| p.stop_after_current));
+    assert_eq!(
+        driver.check_state("Stop After Current Track"),
+        Some(CheckState::Unchecked)
+    );
+    assert!(!driver.shows("Stops After This Track"));
+    assert_steady_deck(&driver, deck_before, window_before, resizes_before);
+}
+
+#[test]
+fn audio_graph_uses_compact_spectrum_and_waveform_heights() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-timeline.wav", 4);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("audio graph and waveform ready", |d| {
+        d.with(|p| {
+            p.queue.len() == 1
+                && p.current_waveform_bins().is_some()
+                && p.test_places.contains_key("spectrum")
+                && p.test_places.contains_key("waveform")
+                && p.test_places.contains_key("audio-graph")
+        })
+    });
+
+    let spectrum = driver.with(|p| p.test_places["spectrum"]);
+    let waveform = driver.with(|p| p.test_places["waveform"]);
+    let graph = driver.with(|p| p.test_places["audio-graph"]);
+    assert!(
+        (spectrum.height - 24.0).abs() <= 0.5,
+        "expected 24 px spectrum height, got {}",
+        spectrum.height
+    );
+    assert!(
+        (waveform.height - 28.0).abs() <= 0.5,
+        "expected 28 px waveform height, got {}",
+        waveform.height
+    );
+    let gap = waveform.y - (spectrum.y + spectrum.height);
+    assert!(
+        (gap - 4.0).abs() <= 0.5,
+        "expected 4 px spacing between spectrum and waveform, got {gap}"
+    );
+    assert!(
+        graph.height <= 84.0,
+        "expected compact audio graph <= 84 px, got {}",
+        graph.height
+    );
+
+    // Compact 28 px waveform remains directly scrubbable by pointer.
+    driver.press("Pause");
+    driver.click_at(
+        waveform.x + waveform.width / 2.0,
+        waveform.y + waveform.height / 2.0,
+    );
+    assert_eq!(driver.with(|p| p.last_position), Duration::from_secs(2));
 }
