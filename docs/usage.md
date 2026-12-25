@@ -25,13 +25,13 @@ The top of the window is the player. It stays the same compact size whether the 
 - The track playing, with its cover art, title, and artist and album. A Stops After This Track badge shows while Stop After Current Track is on.
 - A live frequency spectrum, drawn on the GPU while playing and stopped while paused or while the window is hidden.
 - The whole track's waveform, which is the seek bar: clicking or dragging anywhere along it seeks there, and the played part is drawn in the accent color. Waveforms decode once in the background and are cached on disk by file path, modification time, and size, so reopening a track is immediate.
-- Shuffle, Previous, Play or Pause, Next, Repeat (off, repeat playlist, repeat one), and Stop After Current Track, then Mute and the volume slider. In windows narrower than 420 pixels the volume slider moves under the other buttons.
+- Shuffle, Previous, Play or Pause, Next, Repeat (off, repeat playlist, repeat one), and Stop After Current Track, with Mute and the volume slider below them (or beside them when a tiled window is at least 420 pixels wide).
 
 Pressing Previous (`Ctrl+Left`) restarts the current track when playback is more than 3 seconds in, and moves to the previous track otherwise.
 
 ## The playlist
 
-The playlist button on the toolbar, or `F8`, shows or hides the playlist under the player. Hidden, the window shrinks to the player's height; shown again, it grows back to the height it had with the playlist.
+The playlist button on the toolbar, or `F8`, shows or hides the playlist under the player. The main window has a fixed size and does not resize or maximize: it is 360 pixels wide, locks to the player height with the playlist hidden, and switches to 360 by 720 pixels with the playlist docked.
 
 The playlist's header shows how many tracks it holds, and has Select Tracks, Clear Playlist, and Detach Playlist. Clearing the playlist or removing multiple selected tracks asks for confirmation; removing tracks, replacing, or clearing can be undone with `Ctrl+Z` before quitting. Each row has a drag handle at its start, its title, artist, and duration, and a Track Actions menu with Move Up, Move Down, and Remove from Playlist. The track playing is highlighted.
 
@@ -45,7 +45,7 @@ With a touchscreen, tapping a row plays it. Select Tracks starts choosing rows: 
 
 ## A playlist window of its own
 
-Detach Playlist, or dragging the playlist's header off the window, moves the playlist into a window of its own, and the main window shrinks to the player. The playlist window has the same rows and header, with Add Files, Select Tracks, and Attach Playlist on its toolbar.
+Detach Playlist, or dragging the playlist's header off the window, moves the playlist into a window of its own, and the main window shrinks to the player. The playlist window has the same rows and header, with Add Files, Select Tracks, and Attach Playlist on its toolbar; only the detached playlist window can be resized freely in both directions and maximized.
 
 Attach Playlist, dragging the playlist window's header onto the main window, or closing the playlist window (its close button or `Ctrl+W`) puts the playlist back under the player. `Ctrl+Q` in either window, or closing the main window, saves the playlist and quits Pulse. Pulse reopens with the playlist shown, hidden, or in its own window as it was.
 
@@ -98,6 +98,6 @@ Both windows take these keys.
 
 ## State and cache paths
 
-- The playlist, current track, playback position, volume, shuffle and repeat modes, whether the playlist is shown or in its own window, and the window's height with the playlist are saved in `$XDG_STATE_HOME/org.hexmoss.Pulse/state.json` (defaults to `~/.local/state/org.hexmoss.Pulse/state.json`).
+- The playlist, current track, playback position, volume, shuffle and repeat modes, and whether the playlist is shown or in its own window are saved in `$XDG_STATE_HOME/org.hexmoss.Pulse/state.json` (defaults to `~/.local/state/org.hexmoss.Pulse/state.json`).
 - Computed track waveforms are cached under `$XDG_CACHE_HOME/org.hexmoss.Pulse` (defaults to `~/.cache/org.hexmoss.Pulse`).
 - Set `RUST_LOG=debug` to enable diagnostic logging on stderr.

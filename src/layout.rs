@@ -27,6 +27,41 @@ impl Pulse {
             .map(|deck| (self.toolbar_height.get() + deck).ceil() as u32)
     }
 
+    fn docked_height_cap(&self) -> u32 {
+        DEFAULT_WINDOW_SIZE
+            .1
+            .max(self.compact_height().unwrap_or(0))
+    }
+
+    /// Minimum size of the main window: matches `main_window_max_size` in both
+    /// compact and docked floating modes so the compositor disables edge resize
+    /// and maximizing, while keeping the height floor at the deck when
+    /// constrained.
+    pub(crate) fn main_window_min_size(&self) -> (u32, u32) {
+        let compact = self.compact_height().unwrap_or(0);
+        if self.window_constrained {
+            (MIN_WINDOW_WIDTH, compact)
+        } else if self.playlist_docked() {
+            (DEFAULT_WINDOW_SIZE.0, self.docked_height_cap())
+        } else {
+            (DEFAULT_WINDOW_SIZE.0, compact)
+        }
+    }
+
+    /// Maximum size of the main window: width stays fixed at 360 px; height
+    /// locks to the deck when compact and to the fixed docked height while the
+    /// playlist is docked, and stays unbounded when constrained.
+    pub(crate) fn main_window_max_size(&self) -> (u32, u32) {
+        let height = if self.window_constrained {
+            0
+        } else if self.playlist_docked() {
+            self.docked_height_cap()
+        } else {
+            self.compact_height().unwrap_or(0)
+        };
+        (DEFAULT_WINDOW_SIZE.0, height)
+    }
+
     pub(crate) fn set_playlist_mode(&mut self, visible: bool, detached: bool) -> bool {
         if (self.playlist_visible, self.playlist_detached) == (visible, detached) {
             return false;
@@ -54,19 +89,14 @@ impl Pulse {
         true
     }
 
-    /// Grows the main window to the remembered playlist height while the
-    /// playlist is docked, else shrinks it to the height the deck takes.
+    /// Grows the main window to the fixed docked height while the playlist is
+    /// docked, else shrinks it to the height the deck takes.
     fn fit_main_window(&self) {
-        let width = self.window_size.map_or(DEFAULT_WINDOW_SIZE.0, |(w, _)| {
-            (w.round() as u32).max(MIN_WINDOW_WIDTH)
-        });
-        let compact = self.compact_height().unwrap_or(0);
+        let width = DEFAULT_WINDOW_SIZE.0;
         let height = if self.playlist_docked() {
-            self.expanded_height
-                .unwrap_or(DEFAULT_WINDOW_SIZE.1)
-                .max(compact)
+            self.docked_height_cap()
         } else {
-            compact
+            self.compact_height().unwrap_or(0)
         };
         self.sender.resize(width, height);
     }
@@ -79,12 +109,10 @@ impl Pulse {
         self.deck_height = Some(height);
         let next_compact = self.compact_height();
         if self.playlist_docked() {
-            if prev_compact.is_none()
-                && !self.window_constrained
-                && let Some(compact) = next_compact
+            if !self.window_constrained
                 && let Some((_, win_h)) = self.window_size
-                && win_h <= compact as f32
-                && self.expanded_height.unwrap_or(DEFAULT_WINDOW_SIZE.1) > compact
+                && ((prev_compact.is_none() && win_h < self.docked_height_cap() as f32)
+                    || win_h < next_compact.unwrap_or(0) as f32)
             {
                 self.fit_main_window();
             }
@@ -118,26 +146,13 @@ impl Pulse {
         }
         let first_geometry = self.window_size.is_none();
         self.window_size = Some((geometry.width, geometry.height));
-        let sized_by_person = !constrained;
-        // A frame still at the deck's height (or before the deck is measured)
-        // is not the user's docked playlist height.
-        let taller_than_deck = self
-            .compact_height()
-            .is_some_and(|compact| geometry.height > compact as f32);
-        if self.playlist_docked() && sized_by_person && taller_than_deck {
-            let next = Some(geometry.height.round() as u32);
-            if self.expanded_height != next {
-                self.expanded_height = next;
-                self.persist_state();
-            }
-        } else if ((first_geometry || was_constrained)
-            && self.playlist_docked()
-            && sized_by_person
-            && !taller_than_deck
-            && self.expanded_height.unwrap_or(DEFAULT_WINDOW_SIZE.1)
-                > self.compact_height().unwrap_or(0))
-            || (!self.playlist_docked() && was_constrained && !constrained)
-        {
+        if constrained {
+            return changed;
+        }
+        let off_docked_size = self.playlist_docked()
+            && ((geometry.width - DEFAULT_WINDOW_SIZE.0 as f32).abs() > 0.5
+                || (geometry.height - self.docked_height_cap() as f32).abs() > 0.5);
+        if was_constrained || (first_geometry && off_docked_size) {
             self.fit_main_window();
             changed = true;
         }

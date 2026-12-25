@@ -2,7 +2,7 @@ use meridian_toolkit::{DragData, DropData, DropEvent, DropPhase, WindowGeometry,
 
 use super::{docked_playlist, new_driver, new_driver_sized, queued_ids, write_wav};
 use crate::{
-    DropState, Message, Pulse,
+    DEFAULT_WINDOW_SIZE, DropState, MIN_WINDOW_WIDTH, Message, Pulse,
     config::OpenMode,
     global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsStatus},
     queue, ui,
@@ -19,10 +19,10 @@ fn compact_height(driver: &meridian_toolkit::testing::AppDriver<Pulse>) -> f32 {
 }
 
 #[test]
-fn main_window_fits_the_deck_while_hidden_and_restores_the_playlist_height() {
+fn main_window_fits_the_deck_while_hidden_and_switches_to_fixed_docked_height() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "01-compact.wav", 2);
-    let mut driver = new_driver_sized(dir.path(), 480.0, 900.0);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 900.0);
     driver.send(Message::OpenPaths {
         paths: vec![track],
         replace: true,
@@ -38,21 +38,17 @@ fn main_window_fits_the_deck_while_hidden_and_restores_the_playlist_height() {
     assert!(driver.shows("Track Actions"), "{:?}", driver.texts());
     assert!((window_height(&driver) - 720.0).abs() <= 1.0);
 
-    driver.resize(480.0, 800.0);
-    assert_eq!(driver.with(|p| p.expanded_height), Some(800));
-
     driver.press("Hide Playlist");
     assert!((window_height(&driver) - compact_height(&driver)).abs() <= 1.0);
-    assert_eq!(driver.with(|p| p.expanded_height), Some(800));
 
     driver.shortcut("F8");
-    assert!((window_height(&driver) - 800.0).abs() <= 1.0);
+    assert!((window_height(&driver) - 720.0).abs() <= 1.0);
 }
 
 #[test]
 fn empty_deck_stays_compact_when_the_docked_playlist_opens() {
     let dir = tempfile::tempdir().unwrap();
-    let mut driver = new_driver_sized(dir.path(), 480.0, 720.0);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
     driver.settle();
     let hidden_deck = driver.with(|p| p.deck_height).expect("empty deck measured");
 
@@ -73,7 +69,7 @@ fn empty_deck_stays_compact_when_the_docked_playlist_opens() {
 fn transport_and_volume_wrap_below_420_px_and_sit_side_by_side_above() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "01-wrap.wav", 2);
-    let mut driver = new_driver_sized(dir.path(), 480.0, 720.0);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
     driver.send(Message::OpenPaths {
         paths: vec![track],
         replace: true,
@@ -82,7 +78,13 @@ fn transport_and_volume_wrap_below_420_px_and_sit_side_by_side_above() {
         d.with(|p| p.test_places.contains_key("transport") && p.test_places.contains_key("volume"))
     });
 
+    // Tiled widths let the deck span wider than the fixed 360 px floating width.
+    let tiled = WindowState::default().tiled(true);
+    driver.set_window_state(tiled);
     for width in [360.0_f32, 400.0, 419.0] {
+        driver.send(Message::WindowChanged(
+            WindowGeometry::new(width, 720.0).state(tiled),
+        ));
         driver.resize(width, 720.0);
         driver.settle();
         let transport = driver.with(|p| p.test_places["transport"]);
@@ -98,6 +100,9 @@ fn transport_and_volume_wrap_below_420_px_and_sit_side_by_side_above() {
         );
     }
     for width in [420.0_f32, 480.0, 900.0] {
+        driver.send(Message::WindowChanged(
+            WindowGeometry::new(width, 720.0).state(tiled),
+        ));
         driver.resize(width, 720.0);
         driver.settle();
         let transport = driver.with(|p| p.test_places["transport"]);
@@ -122,7 +127,7 @@ fn waveform_spans_the_deck_for_short_and_long_titles() {
         "Symphony No 9 in D Minor Op 125 Movement IV Presto Allegro Assai Remastered.wav",
         2,
     );
-    let mut driver = new_driver_sized(dir.path(), 600.0, 720.0);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
     driver.send(Message::OpenPaths {
         paths: vec![short, long],
         replace: true,
@@ -136,7 +141,7 @@ fn waveform_spans_the_deck_for_short_and_long_titles() {
     let long_width = driver.with(|p| p.test_places["waveform"].width);
     assert!((short_width - long_width).abs() <= 1.0);
     assert!(
-        (short_width - (600.0 - 32.0)).abs() <= 1.0,
+        (short_width - (360.0 - 32.0)).abs() <= 1.0,
         "waveform should span the deck between its 16 px sides, got {short_width}"
     );
 }
@@ -399,45 +404,78 @@ fn narrow_window_show_and_hide_playlist_expands_and_restores_stacked_compact_hei
 fn maximized_and_tiled_windows_omit_max_height_and_preserve_expanded_height() {
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _ids) = docked_playlist(dir.path(), 3);
-    driver.resize(480.0, 780.0);
-    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+    let compact = driver.with(Pulse::compact_height).expect("deck measured");
+    driver.send(Message::SetExpandedHeight(620));
+    assert_eq!(driver.with(|p| p.expanded_height), Some(620));
 
-    // Maximized window ignores compact max_height and keeps expanded_height untouched.
+    // Maximized window omits max_height, lowers min_height to deck height, and preserves expanded_height.
     let maximized = WindowState::default().maximized(true);
     driver.send(Message::WindowChanged(
         WindowGeometry::new(1262.0, 782.0).state(maximized),
     ));
     assert!(driver.with(|p| p.window_constrained));
-    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (MIN_WINDOW_WIDTH, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, 0)
+    );
+    assert_eq!(driver.with(|p| p.expanded_height), Some(620));
     driver.shortcut("F8");
     assert!(!driver.with(Pulse::playlist_docked));
-    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (MIN_WINDOW_WIDTH, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, 0)
+    );
+    assert_eq!(driver.with(|p| p.expanded_height), Some(620));
 
-    // Unmaximizing while playlist is hidden snaps back to compact height at the restored width.
+    // Unmaximizing while playlist is hidden snaps back to 360 px wide at compact height.
     driver.send(Message::WindowChanged(
-        WindowGeometry::new(480.0, 780.0).state(WindowState::default()),
+        WindowGeometry::new(360.0, 620.0).state(WindowState::default()),
     ));
     assert!(!driver.with(|p| p.window_constrained));
     let (width, height) = driver.window_size().expect("main window open");
     assert!(
-        (width - 480.0).abs() <= 1.0,
-        "expected width 480, got {width}"
+        (width - 360.0).abs() <= 1.0,
+        "expected width 360, got {width}"
     );
     assert!((height - compact_height(&driver)).abs() <= 1.0);
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (DEFAULT_WINDOW_SIZE.0, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, compact)
+    );
 
-    // Tiled window also suppresses compact max_height and preserves expanded_height.
+    // Tiled window also suppresses max_height and keeps min_height at the deck floor.
     driver.shortcut("F8");
     let tiled = WindowState::default().tiled(true);
     driver.send(Message::WindowChanged(
         WindowGeometry::new(640.0, 780.0).state(tiled),
     ));
     assert!(driver.with(|p| p.window_constrained));
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (MIN_WINDOW_WIDTH, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, 0)
+    );
     driver.shortcut("F8");
-    assert_eq!(driver.with(|p| p.expanded_height), Some(780));
+    assert_eq!(driver.with(|p| p.expanded_height), Some(620));
 }
 
 #[test]
-fn docked_startup_with_stale_compact_initial_height_expands_to_saved_height() {
+fn docked_startup_with_stale_compact_initial_height_expands_to_fixed_height() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "01-saved.wav", 2);
     let state_file = dir.path().join("state.json");
@@ -452,15 +490,23 @@ fn docked_startup_with_stale_compact_initial_height_expands_to_saved_height() {
             ..queue::PersistedState::default()
         },
     );
-    let mut driver = new_driver_sized(dir.path(), 480.0, 300.0);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 300.0);
     driver.settle();
-    driver.send(Message::WindowChanged(WindowGeometry::new(480.0, 300.0)));
+    driver.send(Message::WindowChanged(WindowGeometry::new(360.0, 300.0)));
     driver.settle();
     assert_eq!(driver.with(|p| p.expanded_height), Some(680));
     assert!(
-        (window_height(&driver) - 680.0).abs() <= 1.0,
-        "docked startup should rescue stale compact height to 680, got {}",
+        (window_height(&driver) - 720.0).abs() <= 1.0,
+        "docked startup should rescue stale compact height to 720, got {}",
         window_height(&driver)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
     );
 }
 
@@ -468,7 +514,7 @@ fn docked_startup_with_stale_compact_initial_height_expands_to_saved_height() {
 fn unmaximizing_after_showing_playlist_while_maximized_expands_from_compact_height() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "01-unmax.wav", 2);
-    let mut driver = new_driver_sized(dir.path(), 480.0, 720.0);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
     driver.send(Message::OpenPaths {
         paths: vec![track],
         replace: true,
@@ -488,16 +534,131 @@ fn unmaximizing_after_showing_playlist_while_maximized_expands_from_compact_heig
     assert!(driver.with(Pulse::playlist_docked));
 
     driver.send(Message::WindowChanged(
-        WindowGeometry::new(480.0, compact).state(WindowState::default()),
+        WindowGeometry::new(360.0, compact).state(WindowState::default()),
     ));
     driver.settle();
     let (width, height) = driver.window_size().expect("main window open");
     assert!(
-        (width - 480.0).abs() <= 1.0,
-        "expected width 480, got {width}"
+        (width - 360.0).abs() <= 1.0,
+        "expected width 360, got {width}"
     );
     assert!(
         (height - 720.0).abs() <= 1.0,
         "unmaximizing docked playlist from compact floating height should expand to 720, got {height}"
     );
+}
+
+#[test]
+fn main_window_locks_size_in_compact_and_docked_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-bounds.wav", 2);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("compact deck laid out", |d| {
+        d.with(|p| p.queue.len() == 1) && (window_height(d) - compact_height(d)).abs() <= 1.0
+    });
+    let compact = driver.with(Pulse::compact_height).expect("deck measured");
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (DEFAULT_WINDOW_SIZE.0, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, compact)
+    );
+
+    // Compact mode locks width to 360 px and height to deck height in both directions.
+    driver.sender().resize(900, 900);
+    driver.settle();
+    assert_eq!(driver.window_size(), Some((360.0, compact as f32)));
+    driver.sender().resize(200, 100);
+    driver.settle();
+    assert_eq!(driver.window_size(), Some((360.0, compact as f32)));
+
+    // Docked mode locks min and max identically at 360x720 so neither resize nor maximize works.
+    driver.press("Show Playlist");
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+    );
+    driver.sender().resize(900, 900);
+    driver.settle();
+    assert_eq!(driver.window_size(), Some((360.0, 720.0)));
+    driver.sender().resize(360, 620);
+    driver.settle();
+    assert_eq!(driver.window_size(), Some((360.0, 720.0)));
+    driver.sender().resize(200, 100);
+    driver.settle();
+    assert_eq!(driver.window_size(), Some((360.0, 720.0)));
+
+    // Persisted or explicit expanded_height values above 720 px clamp to 720 px.
+    driver.send(Message::SetExpandedHeight(960));
+    assert_eq!(driver.with(|p| p.expanded_height), Some(720));
+
+    // Untiling from a wide tiled geometry restores the fixed 360x720 docked size.
+    let tiled = WindowState::default().tiled(true);
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(640.0, 840.0).state(tiled),
+    ));
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (MIN_WINDOW_WIDTH, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, 0)
+    );
+    driver.send(Message::WindowChanged(
+        WindowGeometry::new(640.0, 840.0).state(WindowState::default()),
+    ));
+    driver.settle();
+    assert_eq!(driver.window_size(), Some((360.0, 720.0)));
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
+    );
+}
+
+#[test]
+fn detached_playlist_window_remains_resizable_and_maximizable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _ids) = docked_playlist(dir.path(), 2);
+    let compact = driver.with(Pulse::compact_height).expect("deck measured");
+
+    driver.press("Detach Playlist");
+    assert_eq!(driver.window_count(), 2);
+    assert_eq!(driver.window_size(), Some((360.0, compact as f32)));
+    assert_eq!(
+        driver.with(Pulse::main_window_min_size),
+        (DEFAULT_WINDOW_SIZE.0, compact)
+    );
+    assert_eq!(
+        driver.with(Pulse::main_window_max_size),
+        (DEFAULT_WINDOW_SIZE.0, compact)
+    );
+    assert_eq!(driver.surface_size(PLAYLIST_WINDOW), Some((400.0, 600.0)));
+
+    // Detached playlist window has unbounded max_size (0, 0) and a 360x280 minimum.
+    driver.sender().resize_window(PLAYLIST_WINDOW, 2560, 1440);
+    driver.settle();
+    assert_eq!(driver.surface_size(PLAYLIST_WINDOW), Some((2560.0, 1440.0)));
+
+    driver.sender().resize_window(PLAYLIST_WINDOW, 520, 680);
+    driver.settle();
+    assert_eq!(driver.surface_size(PLAYLIST_WINDOW), Some((520.0, 680.0)));
+
+    driver.sender().resize_window(PLAYLIST_WINDOW, 200, 100);
+    driver.settle();
+    assert_eq!(driver.surface_size(PLAYLIST_WINDOW), Some((360.0, 280.0)));
 }
