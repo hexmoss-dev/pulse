@@ -15,7 +15,7 @@ use meridian_toolkit::files;
 
 use crate::{
     META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message, OpenOrigin, Pulse, RESTART_THRESHOLD,
-    SPECTRUM_TICK,
+    SPECTRUM_TICK, STANDALONE_POSITION_TICK,
     config::{self, Config, OpenMode},
     engine::EngineEvent,
     global_shortcuts::{
@@ -212,16 +212,30 @@ impl Pulse {
             .retain(|path, _| queued.contains(path.as_path()));
     }
 
+    fn needs_spectrum(&self) -> bool {
+        self.main_window_shown() && !self.suspended
+    }
+
+    fn needs_position_tick(&self) -> bool {
+        self.playlist_standalone() && !self.playlist_suspended && self.is_playing()
+    }
+
     pub(crate) fn update_spectrum_driver(&mut self) {
-        if self.suspended {
-            self.park_spectrum_immediately();
+        if self.needs_spectrum() {
+            if self.is_playing() || self.spectrum.bars().iter().any(|&v| v > 0.0) {
+                self.schedule_spectrum_tick(SPECTRUM_TICK);
+            } else {
+                self.spectrum_timer = None;
+                self.spectrum_handle.clear();
+            }
             return;
         }
-        if self.is_playing() || self.spectrum.bars().iter().any(|&v| v > 0.0) {
-            self.schedule_spectrum_tick();
+        self.spectrum.reset();
+        self.spectrum_handle.clear();
+        if self.needs_position_tick() {
+            self.schedule_spectrum_tick(STANDALONE_POSITION_TICK);
         } else {
             self.spectrum_timer = None;
-            self.spectrum_handle.clear();
         }
     }
 
@@ -231,45 +245,54 @@ impl Pulse {
         self.spectrum_handle.clear();
     }
 
-    fn schedule_spectrum_tick(&mut self) {
-        self.spectrum_timer = Some(self.sender.after(SPECTRUM_TICK, Message::SpectrumTick));
+    fn schedule_spectrum_tick(&mut self, delay: Duration) {
+        self.spectrum_timer = Some(self.sender.after(delay, Message::SpectrumTick));
+    }
+
+    fn sync_playback_position(&mut self) -> bool {
+        let pos = self.engine.position();
+        self.last_position = pos;
+        self.mpris.set_position(pos);
+        let restart_ready = pos > RESTART_THRESHOLD;
+        if restart_ready != self.prev_restart_ready {
+            self.prev_restart_ready = restart_ready;
+            self.sync_mpris();
+        }
+        let secs = pos.as_secs();
+        if secs != self.displayed_second {
+            self.displayed_second = secs;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn step_spectrum(&mut self) -> bool {
-        if self.suspended {
-            self.park_spectrum_immediately();
-            return false;
-        }
-        if self.is_playing() {
-            self.engine.copy_recent_pcm(&mut self.pcm_scratch);
-            let rate = self.engine.sample_rate();
-            let bars = self.spectrum.analyze(&self.pcm_scratch, rate);
-            self.spectrum_handle.set(bars);
-            self.schedule_spectrum_tick();
-
-            let pos = self.engine.position();
-            self.last_position = pos;
-            self.mpris.set_position(pos);
-            let restart_ready = pos > RESTART_THRESHOLD;
-            if restart_ready != self.prev_restart_ready {
-                self.prev_restart_ready = restart_ready;
-                self.sync_mpris();
+        if self.needs_spectrum() {
+            if self.is_playing() {
+                self.engine.copy_recent_pcm(&mut self.pcm_scratch);
+                let rate = self.engine.sample_rate();
+                let bars = self.spectrum.analyze(&self.pcm_scratch, rate);
+                self.spectrum_handle.set(bars);
+                self.schedule_spectrum_tick(SPECTRUM_TICK);
+                return self.sync_playback_position();
             }
-            let secs = pos.as_secs();
-            if secs != self.displayed_second {
-                self.displayed_second = secs;
-                return true;
+            let still_decaying = self.spectrum.decay();
+            if still_decaying {
+                self.spectrum_handle.set(self.spectrum.bars());
+                self.schedule_spectrum_tick(SPECTRUM_TICK);
+            } else {
+                self.spectrum_timer = None;
+                self.spectrum_handle.clear();
             }
             return false;
         }
-        let still_decaying = self.spectrum.decay();
-        if still_decaying {
-            self.spectrum_handle.set(self.spectrum.bars());
-            self.schedule_spectrum_tick();
-        } else {
-            self.spectrum_timer = None;
-            self.spectrum_handle.clear();
+        self.spectrum.reset();
+        self.spectrum_handle.clear();
+        if self.needs_position_tick() {
+            self.schedule_spectrum_tick(STANDALONE_POSITION_TICK);
+            return self.sync_playback_position();
         }
+        self.spectrum_timer = None;
         false
     }
 
@@ -349,8 +372,7 @@ impl Pulse {
                     .queue
                     .current()
                     .map_or_else(String::new, |item| item.title.clone());
-                self.sender
-                    .toast(tr!("toast-cannot-open", name = name, error = message));
+                self.show_toast(tr!("toast-cannot-open", name = name, error = message));
                 self.sync_mpris();
                 true
             }
@@ -382,20 +404,19 @@ impl Pulse {
                 let Some(path) = library::path_of(&uri) else {
                     return false;
                 };
-                if !self.config.keep_in_background {
-                    self.sender.raise();
-                }
+                let restored = if self.config.keep_in_background {
+                    false
+                } else {
+                    self.activate(None)
+                };
                 self.open_paths(
                     vec![path],
                     self.config.open_mode.replaces(),
                     OpenOrigin::External,
                 );
-                return false;
+                return restored;
             }
-            MprisCommand::Raise => {
-                self.sender.raise();
-                return false;
-            }
+            MprisCommand::Raise => return self.activate(None),
             MprisCommand::Quit => {
                 self.quit();
                 return false;
@@ -471,6 +492,7 @@ impl Pulse {
         }
         self.config.keep_in_background = keep;
         self.sender.set_keep_in_background(keep);
+        self.sync_tray();
         config::save(&self.settings, self.config.clone());
         true
     }
@@ -482,6 +504,7 @@ impl Pulse {
         self.config = next;
         self.sender
             .set_keep_in_background(self.config.keep_in_background);
+        self.sync_tray();
         true
     }
 
