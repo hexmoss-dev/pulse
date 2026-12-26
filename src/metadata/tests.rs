@@ -237,3 +237,29 @@ pub(crate) fn test_wav_bytes(sample_rate: u32, frames: usize) -> Vec<u8> {
     let body = [&b"WAVE"[..], &chunk(b"fmt ", &fmt), &chunk(b"data", &data)].concat();
     chunk(b"RIFF", &body)
 }
+
+#[test]
+fn read_track_meta_rejects_fifo_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe-song.mp3");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_for_thread = fifo.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(read_track_meta(&fifo_for_thread, None));
+    });
+    if let Ok(meta) = rx.recv_timeout(Duration::from_secs(1)) {
+        handle.join().unwrap();
+        assert_eq!(meta.title, "pipe-song");
+        assert!(meta.duration.is_none());
+    } else {
+        drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+        let _ = handle.join();
+        panic!("read_track_meta blocked on writerless FIFO");
+    }
+}

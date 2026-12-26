@@ -185,3 +185,29 @@ fn opus_decode_next_reaches_eof_when_all_packets_precede_target() {
     assert_eq!(pcm, [] as [f32; 0]);
     assert_eq!(stream.seek_target, None);
 }
+
+#[test]
+fn open_rejects_fifo_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("track.wav");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_for_thread = fifo.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(DecodedAudio::open(&fifo_for_thread).err());
+    });
+    if let Ok(err) = rx.recv_timeout(Duration::from_secs(1)) {
+        handle.join().unwrap();
+        assert!(
+            matches!(err, Some(DecodeError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidInput),
+            "FIFO must fail with Io(InvalidInput), got {err:?}"
+        );
+    } else {
+        panic!("DecodedAudio::open blocked on writerless FIFO");
+    }
+}

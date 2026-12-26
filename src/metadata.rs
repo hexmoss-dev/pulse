@@ -2,7 +2,6 @@
 //! via Symphonia, with clean filename fallbacks and on-disk cover caching for MPRIS.
 
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -65,7 +64,7 @@ pub fn read_track_meta(path: &Path, cache_dir: Option<&Path>) -> TrackMeta {
 }
 
 fn probe_track_meta(path: &Path, cache_dir: Option<&Path>) -> Option<TrackMeta> {
-    let file = File::open(path).ok()?;
+    let file = crate::library::open_regular_file(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {

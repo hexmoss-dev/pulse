@@ -1,7 +1,7 @@
 //! Audio file decoding via `meridian-media`: `AudioFile` for Symphonia codecs
 //! and `AudioDecoder` with Symphonia demuxing for Ogg/Matroska Opus tracks.
 
-use std::{fs::File, io, path::Path, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use meridian_media::{
     audio::{AudioDecoder, AudioError, symphonia::AudioFile},
@@ -56,7 +56,7 @@ impl DecodedAudio {
     /// Returns an error if the file cannot be read or contains no decodable track.
     pub fn open(path: &Path) -> Result<Self, DecodeError> {
         let extension = path.extension().and_then(|ext| ext.to_str());
-        let file = File::open(path)?;
+        let file = crate::library::open_regular_file(path)?;
         match AudioFile::open(file, extension) {
             Ok(audio) => Ok(Self(DecoderBackend::Symphonia(Box::new(audio)))),
             Err(primary_error) => match open_opus_stream(path, extension) {
@@ -115,7 +115,7 @@ impl DecodedAudio {
 }
 
 fn open_opus_stream(path: &Path, extension: Option<&str>) -> Result<OpusStream, DecodeError> {
-    let file = File::open(path)?;
+    let file = crate::library::open_regular_file(path)?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
     if let Some(ext) = extension {
