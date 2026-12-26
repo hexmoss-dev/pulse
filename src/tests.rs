@@ -4,12 +4,17 @@ mod playlist;
 mod standalone;
 mod windows;
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use meridian_toolkit::{CheckState, Placed, WindowGeometry, WindowState, testing::AppDriver};
 
 use crate::{
-    Message, Pulse, metadata::tests::test_wav_bytes, queue::RepeatMode, spectrum::FFT_SIZE,
+    MAX_COVER_BLOBS, Message, Pulse, metadata::tests::test_wav_bytes, queue::RepeatMode,
+    spectrum::FFT_SIZE,
 };
 
 fn new_driver(dir: &Path) -> AppDriver<Pulse> {
@@ -626,4 +631,95 @@ fn stale_meta_batch_does_not_leak_covers() {
         },
     )]));
     assert!(driver.with(|p| p.covers.is_empty() && p.cover_blobs.is_empty()));
+}
+
+fn meta_with_cover(
+    title: impl Into<String>,
+    content_hash: u64,
+    fill: u8,
+) -> crate::metadata::TrackMeta {
+    crate::metadata::TrackMeta {
+        title: title.into(),
+        artist: None,
+        album: None,
+        duration: None,
+        cover: Some(crate::metadata::CoverArt {
+            bytes: std::sync::Arc::from(vec![fill; 1024]),
+            content_hash,
+            cached_path: None,
+        }),
+    }
+}
+
+#[test]
+fn cover_blob_cache_caps_memory_pins_current_and_skips_inactive_repaints() {
+    let dir = tempfile::tempdir().unwrap();
+    let count = MAX_COVER_BLOBS + 8;
+    let paths: Vec<PathBuf> = (0..count)
+        .map(|idx| dir.path().join(format!("track-{idx:03}.wav")))
+        .collect();
+    let driver = new_driver(dir.path());
+    let mut pulse = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state-cover.json"),
+        dir.path().join("cache-cover"),
+    );
+    pulse.playlist_visible = true;
+    let ids = pulse.queue.append(paths.clone());
+
+    let current_changed = pulse.apply_meta_batch(vec![(
+        ids[0],
+        paths[0].clone(),
+        meta_with_cover("track-000", 10_000, 0xAA),
+    )]);
+    assert!(current_changed, "current track cover update must repaint");
+
+    let inactive_id = ids[1];
+    let inactive_changed = pulse.apply_meta_batch(vec![(
+        inactive_id,
+        paths[1].clone(),
+        meta_with_cover("track-001", 10_001, 0xBB),
+    )]);
+    assert!(
+        !inactive_changed,
+        "non-current cover-only metadata batch must not trigger UI repaint"
+    );
+
+    let batch: Vec<_> = (2..count)
+        .map(|idx| {
+            let fill = u8::try_from(idx % 251).unwrap();
+            (
+                ids[idx],
+                paths[idx].clone(),
+                meta_with_cover(format!("track-{idx:03}"), 10_000 + idx as u64, fill),
+            )
+        })
+        .collect();
+    let _ = pulse.apply_meta_batch(batch);
+    assert!(
+        pulse.cover_blobs.len() <= MAX_COVER_BLOBS,
+        "cover_blobs ({}) must not exceed MAX_COVER_BLOBS ({MAX_COVER_BLOBS})",
+        pulse.cover_blobs.len()
+    );
+    assert!(
+        pulse.cover_blobs.contains_key(&10_000),
+        "currently playing track's cover blob must stay pinned"
+    );
+    assert!(
+        !pulse.cover_blobs.contains_key(&10_001),
+        "oldest non-pinned cover blob must be evicted once cap is exceeded"
+    );
+
+    // Switching to an evicted track and re-delivering its cover blob must trigger a repaint.
+    assert!(pulse.queue.select_id(inactive_id));
+    let reloaded = pulse.apply_meta_batch(vec![(
+        inactive_id,
+        paths[1].clone(),
+        meta_with_cover("track-001", 10_001, 0xBB),
+    )]);
+    assert!(
+        reloaded,
+        "reloading an evicted cover for the now-current track must repaint"
+    );
+    assert!(pulse.current_cover().is_some());
 }

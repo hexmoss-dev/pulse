@@ -14,8 +14,8 @@ use std::{
 use meridian_toolkit::files;
 
 use crate::{
-    META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message, OpenOrigin, Pulse, RESTART_THRESHOLD,
-    SPECTRUM_TICK, STANDALONE_POSITION_TICK,
+    MAX_COVER_BLOB_BYTES, MAX_COVER_BLOBS, META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message,
+    OpenOrigin, Pulse, RESTART_THRESHOLD, SPECTRUM_TICK, STANDALONE_POSITION_TICK, StoredCover,
     config::{self, Config, OpenMode},
     engine::EngineEvent,
     global_shortcuts::{
@@ -82,6 +82,14 @@ impl Pulse {
         };
         self.engine
             .load(track.path.clone(), start_position, autoplay);
+        if let Some(entry) = self.covers.get(&track.path) {
+            let hash = entry.content_hash;
+            if self.cover_blobs.contains_key(&hash) {
+                self.touch_cover_blob_order(hash);
+            } else {
+                self.spawn_meta_batch(vec![(track.id, track.path.clone())], Some(track.id));
+            }
+        }
         self.ensure_waveform(track.path);
         self.update_spectrum_driver();
         self.sync_mpris();
@@ -206,10 +214,57 @@ impl Pulse {
             .collect();
         self.cover_blobs
             .retain(|hash, _| active_hashes.contains(hash));
+        self.cover_blob_order
+            .retain(|hash| self.cover_blobs.contains_key(hash));
+        self.cover_blob_bytes = self.cover_blobs.values().map(|bytes| bytes.len()).sum();
         self.waveforms
             .retain(|path, _| queued.contains(path.as_path()));
         self.waveform_segments
             .retain(|path, _| queued.contains(path.as_path()));
+    }
+
+    fn current_cover_hash(&self) -> Option<u64> {
+        let path = &self.queue.current()?.path;
+        self.covers.get(path).map(|cover| cover.content_hash)
+    }
+
+    fn touch_cover_blob_order(&mut self, hash: u64) {
+        if let Some(pos) = self.cover_blob_order.iter().position(|&item| item == hash) {
+            self.cover_blob_order.remove(pos);
+        }
+        self.cover_blob_order.push_back(hash);
+    }
+
+    fn store_cover_blob(&mut self, hash: u64, bytes: Arc<[u8]>, pinned: Option<u64>) {
+        if self.cover_blobs.contains_key(&hash) {
+            self.touch_cover_blob_order(hash);
+            return;
+        }
+        let size = bytes.len();
+        self.cover_blobs.insert(hash, bytes);
+        self.cover_blob_bytes = self.cover_blob_bytes.saturating_add(size);
+        self.cover_blob_order.push_back(hash);
+        self.evict_cover_blobs(pinned);
+    }
+
+    fn evict_cover_blobs(&mut self, pinned: Option<u64>) {
+        while (self.cover_blobs.len() > MAX_COVER_BLOBS
+            || self.cover_blob_bytes > MAX_COVER_BLOB_BYTES)
+            && self.cover_blobs.len() > 1
+        {
+            let Some(pos) = self
+                .cover_blob_order
+                .iter()
+                .position(|&hash| Some(hash) != pinned)
+            else {
+                break;
+            };
+            if let Some(evicted_hash) = self.cover_blob_order.remove(pos)
+                && let Some(removed) = self.cover_blobs.remove(&evicted_hash)
+            {
+                self.cover_blob_bytes = self.cover_blob_bytes.saturating_sub(removed.len());
+            }
+        }
     }
 
     fn needs_spectrum(&self) -> bool {
@@ -309,16 +364,23 @@ impl Pulse {
                     .update_meta(id, meta.title, meta.artist, meta.album, meta.duration);
             any_changed |= meta_changed;
             let mut cover_changed = false;
-            if let Some(mut cover) = meta.cover {
-                let shared_bytes = self
-                    .cover_blobs
-                    .entry(cover.content_hash)
-                    .or_insert_with(|| Arc::clone(&cover.bytes));
-                cover.bytes = Arc::clone(shared_bytes);
+            if let Some(cover) = meta.cover {
+                let is_current = current_id == Some(id);
+                let had_blob = self.cover_blobs.contains_key(&cover.content_hash);
                 let prev_hash = self.covers.get(&path).map(|old| old.content_hash);
-                cover_changed = prev_hash != Some(cover.content_hash);
-                self.covers.insert(path, cover);
-                any_changed |= cover_changed;
+                self.covers.insert(
+                    path,
+                    StoredCover {
+                        content_hash: cover.content_hash,
+                        cached_path: cover.cached_path,
+                    },
+                );
+                let pinned = self.current_cover_hash();
+                self.store_cover_blob(cover.content_hash, cover.bytes, pinned);
+                cover_changed = prev_hash != Some(cover.content_hash) || (is_current && !had_blob);
+                if is_current {
+                    any_changed |= cover_changed;
+                }
             }
             if current_id == Some(id) && (meta_changed || cover_changed) {
                 current_touched = true;
