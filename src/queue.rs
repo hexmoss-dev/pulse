@@ -5,7 +5,7 @@ mod persistence;
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    io,
     path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -748,12 +748,13 @@ enum TrackFileError {
 }
 
 fn check_readable_file(path: &Path) -> Result<(), TrackFileError> {
-    let meta = fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(TrackFileError::NotRegularFile);
+    match crate::library::open_regular_file(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+            Err(TrackFileError::NotRegularFile)
+        }
+        Err(err) => Err(TrackFileError::Io(err)),
     }
-    fs::File::open(path)?;
-    Ok(())
 }
 
 fn fisher_yates(slice: &mut [usize], state: &mut u64) {

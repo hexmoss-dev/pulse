@@ -618,3 +618,25 @@ fn load_state_bounded_accepts_exact_limit_and_rejects_streaming_overflow() {
         assert!(persistence::load_state_bounded(proc_stat, 8).is_none());
     }
 }
+
+#[test]
+fn check_readable_file_rejects_fifo_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe-track.flac");
+    let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_for_thread = fifo.clone();
+    let handle = thread::spawn(move || {
+        let _ = tx.send(check_readable_file(&fifo_for_thread));
+    });
+    if let Ok(result) = rx.recv_timeout(Duration::from_secs(1)) {
+        handle.join().unwrap();
+        assert!(matches!(result, Err(TrackFileError::NotRegularFile)));
+    } else {
+        drop(OpenOptions::new().write(true).open(&fifo));
+        let _ = handle.join();
+        panic!("check_readable_file blocked on writerless FIFO");
+    }
+}

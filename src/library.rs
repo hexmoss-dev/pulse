@@ -3,11 +3,52 @@
 use std::{
     cmp::Ordering,
     collections::HashSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
 const MAX_FOLDER_DEPTH: usize = 8;
+
+/// Linux `O_NONBLOCK` flag so opening a FIFO returns immediately before `fstat` rejects it.
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = {
+    #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
+    {
+        0x0080
+    }
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    {
+        0x4000
+    }
+    #[cfg(not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    )))]
+    {
+        0o4000
+    }
+};
+
+/// Opens `path` without blocking on FIFOs and rejects non-regular files via `fstat`.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(O_NONBLOCK);
+    }
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
 
 /// File extensions accepted by Pulse's decoders.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
