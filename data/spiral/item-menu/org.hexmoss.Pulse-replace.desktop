@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Play in Audio Player
-Name[ru]=Воспроизвести в Аудиопроигрывателе
-Name[uk]=Відтворити в Аудіопрогравачі
+Name=Play
+Name[ru]=Воспроизвести
+Name[uk]=Відтворити
 Comment=Replace the playlist with the selected audio
 Comment[ru]=Заменить список воспроизведения выбранным аудио
 Comment[uk]=Замінити список відтворення вибраним аудіо
@@ -10,4 +10,8 @@ Exec=pulse --replace %U
 TryExec=pulse
 Icon=org.hexmoss.Pulse
 MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/opus;audio/mp4;audio/aac;audio/x-aac;audio/wav;audio/x-wav;audio/x-matroska;audio/webm;inode/directory;
+X-Spiral-Submenu=Player
+X-Spiral-Submenu[ru]=Плеер
+X-Spiral-Submenu[uk]=Плеєр
+X-Spiral-Order=10
 X-Spiral-DefaultDisabled=true
