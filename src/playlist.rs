@@ -262,14 +262,20 @@ impl Pulse {
         let preserved_active = self.queue.restore_undo(snapshot, active_match);
         self.retain_cached_for_queue();
 
+        let priority_id = self.queue.current().map(|item| item.id);
         let missing_meta: Vec<(u64, PathBuf)> = self
             .queue
             .items()
             .iter()
-            .filter(|item| !self.covers.contains_key(&item.path))
+            .filter(|item| {
+                !self.covers.contains_key(&item.path)
+                    || (priority_id == Some(item.id)
+                        && self.covers.get(&item.path).is_some_and(|cover| {
+                            !self.cover_blobs.contains_key(&cover.content_hash)
+                        }))
+            })
             .map(|item| (item.id, item.path.clone()))
             .collect();
-        let priority_id = self.queue.current().map(|item| item.id);
         self.spawn_meta_batch(missing_meta, priority_id);
 
         if preserved_active {

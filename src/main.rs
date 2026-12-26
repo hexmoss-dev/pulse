@@ -42,7 +42,7 @@ use crate::{
     config::{Config, OpenMode},
     engine::{AudioEngine, EngineEvent},
     global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState},
-    metadata::{CoverArt, TrackMeta},
+    metadata::TrackMeta,
     mpris::{MprisCommand, MprisService, MprisState, PlaybackStatus},
     queue::{PersistedState, Queue, QueueItem, QueueSnapshot, StateSaver},
     spectrum::{SPECTRUM_BARS, SpectrumAnalyzer},
@@ -64,6 +64,10 @@ pub(crate) const MIN_WINDOW_WIDTH: u32 = 360;
 pub(crate) const META_BATCH_SIZE: usize = 16;
 /// Larger batch size once the first visible screenful of tracks has metadata.
 pub(crate) const META_BULK_BATCH_SIZE: usize = 64;
+/// Maximum distinct album cover blobs kept in RAM for instant track switches.
+pub(crate) const MAX_COVER_BLOBS: usize = 64;
+/// Upper bound on total in-memory cover art bytes across queued albums.
+pub(crate) const MAX_COVER_BLOB_BYTES: usize = 32 * 1024 * 1024;
 
 fn main() -> ExitCode {
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
@@ -137,6 +141,12 @@ fn main() -> ExitCode {
                 default_cache_dir(),
             )
         })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredCover {
+    pub(crate) content_hash: u64,
+    pub(crate) cached_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,8 +304,10 @@ pub struct Pulse {
     pub(crate) spectrum: SpectrumAnalyzer,
     pub(crate) spectrum_timer: Option<Timer>,
     pub(crate) pcm_scratch: Vec<f32>,
-    pub(crate) covers: HashMap<PathBuf, CoverArt>,
+    pub(crate) covers: HashMap<PathBuf, StoredCover>,
     pub(crate) cover_blobs: HashMap<u64, Arc<[u8]>>,
+    pub(crate) cover_blob_order: VecDeque<u64>,
+    pub(crate) cover_blob_bytes: usize,
     pub(crate) waveforms: HashMap<PathBuf, Waveform>,
     pub(crate) waveform_segments: HashMap<PathBuf, Vec<Segment>>,
     placeholder_segments: Vec<Segment>,
@@ -460,6 +472,8 @@ impl Pulse {
             pcm_scratch: Vec::with_capacity(2048),
             covers: HashMap::new(),
             cover_blobs: HashMap::new(),
+            cover_blob_order: VecDeque::new(),
+            cover_blob_bytes: 0,
             waveforms: HashMap::new(),
             waveform_segments: HashMap::new(),
             placeholder_segments: ui::placeholder_waveform_segments(),
@@ -536,9 +550,10 @@ impl Pulse {
         self.global_shortcuts.configure(parent_window.into());
     }
 
-    pub(crate) fn current_cover(&self) -> Option<&CoverArt> {
+    pub(crate) fn current_cover(&self) -> Option<&Arc<[u8]>> {
         let path = &self.queue.current()?.path;
-        self.covers.get(path)
+        let entry = self.covers.get(path)?;
+        self.cover_blobs.get(&entry.content_hash)
     }
 
     #[cfg(test)]

@@ -144,7 +144,7 @@ fn now_playing(pulse: &Pulse, track: &QueueItem) -> View<Message> {
 
 fn cover_card(pulse: &Pulse) -> View<Message> {
     let inner: View<Message> = match pulse.current_cover() {
-        Some(cover) => fitted_picture_bytes(cover.bytes.clone())
+        Some(bytes) => fitted_picture_bytes(std::sync::Arc::clone(bytes))
             .min_size(COVER_SIDE, COVER_SIDE)
             .max_width(COVER_SIDE)
             .max_height(COVER_SIDE),
