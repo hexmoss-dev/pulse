@@ -42,6 +42,7 @@ BuildRequires:  cmake
 
 # Pulse runs in a meridian session with PipeWire audio output and Vulkan rendering.
 Requires:       meridian
+Requires:       meridian-picture-loader%{?_isa}
 Requires:       pipewire-libs%{?_isa}
 Requires:       vulkan-loader%{?_isa}
 Requires:       hicolor-icon-theme
