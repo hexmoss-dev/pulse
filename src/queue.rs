@@ -1,7 +1,7 @@
 //! Playback queue state, shuffle/repeat navigation, multi-item reordering,
 //! in-memory undo snapshots, and XDG state persistence.
 
-mod persistence;
+pub(crate) mod persistence;
 
 use std::{
     collections::{HashMap, HashSet},

@@ -90,12 +90,14 @@ pub fn load_state(state_file: &Path) -> Option<PersistedState> {
     load_state_bounded(state_file, MAX_QUEUE_STATE_BYTES)
 }
 
-pub(super) fn load_state_bounded(state_file: &Path, max_bytes: u64) -> Option<PersistedState> {
+/// Opens `path` with `O_NONBLOCK`, verifies it is a regular file, and reads at
+/// most `max_bytes` bytes without blocking on FIFOs or unbounded files.
+pub(crate) fn read_regular_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let mut open = OpenOptions::new();
     open.read(true);
     #[cfg(target_os = "linux")]
     open.custom_flags(O_NONBLOCK);
-    let file = open.open(state_file).ok()?;
+    let file = open.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
@@ -108,6 +110,11 @@ pub(super) fn load_state_bounded(state_file: &Path, max_bytes: u64) -> Option<Pe
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
         return None;
     }
+    Some(bytes)
+}
+
+pub(super) fn load_state_bounded(state_file: &Path, max_bytes: u64) -> Option<PersistedState> {
+    let bytes = read_regular_bounded(state_file, max_bytes)?;
     serde_json::from_slice(&bytes).ok()
 }
 
