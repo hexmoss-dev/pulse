@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.4.0" date="2026-12-26">
+      <description>
+        <p>Audio Player introduces a compact player deck with a detachable playlist window that continues playback as a standalone player when the main window closes, adds queue undo, multi-select, virtualized drag-and-drop reordering, global shortcuts, open-mode and background playback preferences, and Player submenu actions for file context menus, confirms destructive playlist actions, keeps window sizing steady when toggling stop-after-current, and builds against meridian-toolkit and meridian-media 0.9.0.</p>
+        <p xml:lang="uk">Аудіоплеєр отримав компактну деку відтворення з відокремлюваним вікном списку, яке може працювати як окремий плеєр після закриття основного вікна, додає скасування змін черги, множинний вибір, віртуалізоване перетягування, глобальні клавіатурні скорочення, налаштування режиму відкриття й фонового відтворення та дії підменю «Плеєр» у контекстному меню файлів, запитує підтвердження перед очищенням списку, зберігає сталий розмір вікна при увімкненні зупинки після поточної доріжки та збирається з meridian-toolkit і meridian-media 0.9.0.</p>
+        <p xml:lang="ru">Аудиоплеер получил компактную деку с открепляемым окном списка воспроизведения, которое продолжает работу как самостоятельный проигрыватель после закрытия основного окна, добавляет отмену действий в очереди, множественный выбор, виртуализированное перетаскивание, глобальные сочетания клавиш, настройки режима открытия и фонового воспроизведения, пункты подменю «Плеер» в контекстном меню файлов, подтверждение очистки списка, стабильный размер окна при остановке после текущего трека и собирается с meridian-toolkit и meridian-media 0.9.0.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-24">
       <description>
         <p>Audio Player builds against meridian-toolkit and meridian-media 0.8.3.</p>
