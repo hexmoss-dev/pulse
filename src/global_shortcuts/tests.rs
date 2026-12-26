@@ -77,6 +77,8 @@ struct RecordedCalls {
 struct MockPortal {
     version: u32,
     bind_response_code: u32,
+    hold_create_response: bool,
+    custom_request_path: Option<String>,
     bus: Connection,
     recorded: Arc<Mutex<RecordedCalls>>,
 }
@@ -97,7 +99,10 @@ impl MockPortal {
         let handle_token = option_str(&options, "handle_token").unwrap_or_else(|| "req".to_owned());
         let session_token =
             option_str(&options, "session_handle_token").unwrap_or_else(|| "sess".to_owned());
-        let req_path = format!("{PORTAL_PATH}/request/{sender}/{handle_token}");
+        let req_path = self
+            .custom_request_path
+            .clone()
+            .unwrap_or_else(|| format!("{PORTAL_PATH}/request/{sender}/{handle_token}"));
         let sess_path = format!("{PORTAL_PATH}/session/{sender}/{session_token}");
         self.recorded.lock().unwrap().session_path = Some(sess_path.clone());
 
@@ -110,28 +115,43 @@ impl MockPortal {
             .await
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
-        let bus = self.bus.clone();
-        let req_for_signal = req_path.clone();
-        let sess_for_signal = sess_path.clone();
-        self.bus
-            .executor()
-            .spawn(
-                async move {
-                    let mut results: HashMap<String, Value<'_>> = HashMap::new();
-                    results.insert("session_handle".to_owned(), Value::from(sess_for_signal));
-                    let _ = bus
-                        .emit_signal(
-                            None::<&str>,
-                            req_for_signal.as_str(),
-                            REQUEST_IFACE,
-                            "Response",
-                            &(0_u32, results),
-                        )
-                        .await;
-                },
-                "mock-create-session-response",
-            )
-            .detach();
+        if self.custom_request_path.is_some() {
+            let mut results: HashMap<String, Value<'_>> = HashMap::new();
+            results.insert("session_handle".to_owned(), Value::from(sess_path));
+            let _ = self
+                .bus
+                .emit_signal(
+                    None::<&str>,
+                    req_path.as_str(),
+                    REQUEST_IFACE,
+                    "Response",
+                    &(0_u32, results),
+                )
+                .await;
+        } else if !self.hold_create_response {
+            let bus = self.bus.clone();
+            let req_for_signal = req_path.clone();
+            let sess_for_signal = sess_path.clone();
+            self.bus
+                .executor()
+                .spawn(
+                    async move {
+                        let mut results: HashMap<String, Value<'_>> = HashMap::new();
+                        results.insert("session_handle".to_owned(), Value::from(sess_for_signal));
+                        let _ = bus
+                            .emit_signal(
+                                None::<&str>,
+                                req_for_signal.as_str(),
+                                REQUEST_IFACE,
+                                "Response",
+                                &(0_u32, results),
+                            )
+                            .await;
+                    },
+                    "mock-create-session-response",
+                )
+                .detach();
+        }
 
         OwnedObjectPath::try_from(req_path).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
@@ -274,6 +294,16 @@ fn start_mock_portal(
     version: u32,
     recorded: &Arc<Mutex<RecordedCalls>>,
 ) -> (Connection, Connection) {
+    start_custom_mock_portal(daemon, version, recorded, false, None)
+}
+
+fn start_custom_mock_portal(
+    daemon: &PrivateBus,
+    version: u32,
+    recorded: &Arc<Mutex<RecordedCalls>>,
+    hold_create_response: bool,
+    custom_request_path: Option<String>,
+) -> (Connection, Connection) {
     zbus::block_on(async {
         let server_bus = daemon.connect().await;
         server_bus
@@ -283,6 +313,8 @@ fn start_mock_portal(
                 MockPortal {
                     version,
                     bind_response_code: 0,
+                    hold_create_response,
+                    custom_request_path,
                     bus: server_bus.clone(),
                     recorded: Arc::clone(recorded),
                 },
@@ -499,4 +531,118 @@ fn missing_portal_reports_unavailable_cleanly() {
         rx.recv_timeout(WAIT).expect("Unavailable"),
         GlobalShortcutsEvent::Unavailable
     );
+}
+
+#[test]
+fn portal_exit_during_create_session_and_active_emits_unavailable() {
+    let quick = Duration::from_millis(800);
+
+    // Case 1: portal exits while CreateSession is pending without emitting Response.
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let (server_bus, client_bus) = start_custom_mock_portal(&daemon, 2, &recorded, true, None);
+    let service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+    let deadline = std::time::Instant::now() + WAIT;
+    while recorded.lock().unwrap().session_path.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        recorded.lock().unwrap().session_path.is_some(),
+        "CreateSession must reach mock portal"
+    );
+    zbus::block_on(server_bus.close()).expect("close mock portal bus");
+    assert_eq!(
+        rx.recv_timeout(quick)
+            .expect("Unavailable after portal exit during CreateSession"),
+        GlobalShortcutsEvent::Unavailable
+    );
+    drop(service);
+
+    // Case 2: portal exits after Ready during active playback.
+    {
+        let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+        let (tx, rx) = mpsc::channel();
+        let (server_bus, client_bus) = start_mock_portal(&daemon, 2, &recorded);
+        let _service = GlobalShortcutsService::start_on_connection(
+            client_bus,
+            MOCK_DEST.to_owned(),
+            move |event| {
+                let _ = tx.send(event);
+            },
+        );
+        assert!(matches!(
+            rx.recv_timeout(WAIT).expect("receives Ready"),
+            GlobalShortcutsEvent::Ready { .. }
+        ));
+        zbus::block_on(server_bus.close()).expect("close mock portal bus");
+        assert_eq!(
+            rx.recv_timeout(quick)
+                .expect("Unavailable after portal exit while active"),
+            GlobalShortcutsEvent::Unavailable
+        );
+    }
+}
+
+#[test]
+fn non_default_request_path_receives_immediate_response() {
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let custom_path = format!("{PORTAL_PATH}/request/custom/immediate");
+    let (_server_bus, client_bus) =
+        start_custom_mock_portal(&daemon, 2, &recorded, false, Some(custom_path));
+
+    let _service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    let ready = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("Ready with custom request path");
+    assert!(matches!(
+        ready,
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn owner_lost_ignores_stale_prior_owner_transitions() {
+    let signal = |name: &str, old_owner: &str, new_owner: &str| {
+        Message::signal(
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameOwnerChanged",
+        )
+        .expect("signal builder")
+        .build(&(name, old_owner, new_owner))
+        .expect("NameOwnerChanged message")
+    };
+
+    // Stale transitions queued before probe_portal resolved :1.20 must not tear down :1.20.
+    let stale_release = signal(MOCK_DEST, ":1.10", "");
+    let current_acquire = signal(MOCK_DEST, "", ":1.20");
+    assert!(!owner_lost_in_message(&stale_release, MOCK_DEST, ":1.20"));
+    assert!(!owner_lost_in_message(&current_acquire, MOCK_DEST, ":1.20"));
+
+    // Losing or replacing the active owner :1.20 must report loss.
+    let active_release = signal(MOCK_DEST, ":1.20", "");
+    let active_replaced = signal(MOCK_DEST, ":1.20", ":1.30");
+    let other_name = signal("org.example.Other", ":1.20", "");
+    assert!(owner_lost_in_message(&active_release, MOCK_DEST, ":1.20"));
+    assert!(owner_lost_in_message(&active_replaced, MOCK_DEST, ":1.20"));
+    assert!(!owner_lost_in_message(&other_name, MOCK_DEST, ":1.20"));
 }

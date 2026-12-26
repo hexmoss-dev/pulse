@@ -217,11 +217,17 @@ async fn run_portal_loop(
     stop: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
 ) {
+    let Ok(mut owner_changes) = subscribe_owner_changes(&bus, &dest).await else {
+        on_event(GlobalShortcutsEvent::Unavailable);
+        return;
+    };
     let Some((portal_owner, version)) = probe_portal(&bus, &dest).await else {
         on_event(GlobalShortcutsEvent::Unavailable);
         return;
     };
-    let Some(session_handle) = create_session(&bus, &dest, &portal_owner, &rx).await else {
+    let Some(session_handle) =
+        create_session(&bus, &dest, &portal_owner, &mut owner_changes, &rx).await
+    else {
         if !stop.load(Ordering::Acquire) {
             on_event(GlobalShortcutsEvent::Unavailable);
         }
@@ -232,7 +238,16 @@ async fn run_portal_loop(
         on_event(GlobalShortcutsEvent::Unavailable);
         return;
     };
-    match bind_shortcuts(&bus, &dest, &portal_owner, &session_handle, &rx).await {
+    match bind_shortcuts(
+        &bus,
+        &dest,
+        &portal_owner,
+        &session_handle,
+        &mut owner_changes,
+        &rx,
+    )
+    .await
+    {
         Some(BindOutcome::Bound(shortcuts)) => {
             on_event(GlobalShortcutsEvent::Ready {
                 portal_version: version,
@@ -254,14 +269,34 @@ async fn run_portal_loop(
     }
 
     while !stop.load(Ordering::Acquire) {
-        match select_either(next_message(&mut signal_stream), rx.recv()).await {
-            Either::Left(Some(Ok(msg))) => {
+        let bus_event = select_either(
+            next_message(&mut signal_stream),
+            next_message(&mut owner_changes),
+        );
+        match select_either(bus_event, rx.recv()).await {
+            Either::Left(Either::Left(Some(Ok(msg)))) => {
                 handle_portal_signal(&msg, &session_handle, &on_event);
             }
-            Either::Left(Some(Err(error))) => {
+            Either::Left(Either::Right(Some(Ok(msg)))) => {
+                if owner_lost_in_message(&msg, &dest, &portal_owner) {
+                    if !stop.load(Ordering::Acquire) {
+                        on_event(GlobalShortcutsEvent::Unavailable);
+                    }
+                    return;
+                }
+            }
+            Either::Left(Either::Left(Some(Err(error))) | Either::Right(Some(Err(error)))) => {
                 tracing::debug!("GlobalShortcuts signal stream error: {error}");
             }
-            Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => break,
+            Either::Left(Either::Right(None)) => {
+                if !stop.load(Ordering::Acquire) {
+                    on_event(GlobalShortcutsEvent::Unavailable);
+                }
+                return;
+            }
+            Either::Left(Either::Left(None)) | Either::Right(Ok(Command::Shutdown) | Err(_)) => {
+                break;
+            }
             Either::Right(Ok(Command::Configure { parent_window })) => {
                 if version >= CONFIGURE_MIN_VERSION {
                     configure_shortcuts(&bus, &dest, &session_handle, &parent_window).await;
@@ -304,14 +339,12 @@ async fn create_session(
     bus: &Connection,
     dest: &str,
     portal_owner: &str,
+    owner_changes: &mut MessageStream,
     rx: &async_channel::Receiver<Command>,
 ) -> Option<OwnedObjectPath> {
     let handle_token = next_token("pulse_req");
     let session_token = next_token("pulse_sess");
-    let expected_path = expected_request_path(bus, &handle_token)?;
-    let mut responses = subscribe_request_response(bus, portal_owner, &expected_path)
-        .await
-        .ok()?;
+    let mut responses = subscribe_request_response(bus, portal_owner).await.ok()?;
 
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("handle_token", Value::from(handle_token.as_str()));
@@ -328,13 +361,16 @@ async fn create_session(
         .await
         .ok()?;
     let actual_path: OwnedObjectPath = reply.body().deserialize().ok()?;
-    if actual_path.as_str() != expected_path {
-        responses = subscribe_request_response(bus, portal_owner, actual_path.as_str())
-            .await
-            .ok()?;
-    }
 
-    let (code, results) = wait_request_response(&mut responses, rx).await?;
+    let (code, results) = wait_request_response(
+        &mut responses,
+        owner_changes,
+        dest,
+        portal_owner,
+        actual_path.as_str(),
+        rx,
+    )
+    .await?;
     if code != 0 {
         tracing::debug!("GlobalShortcuts.CreateSession returned response code {code}");
         return None;
@@ -353,13 +389,11 @@ async fn bind_shortcuts(
     dest: &str,
     portal_owner: &str,
     session_handle: &OwnedObjectPath,
+    owner_changes: &mut MessageStream,
     rx: &async_channel::Receiver<Command>,
 ) -> Option<BindOutcome> {
     let handle_token = next_token("pulse_bind");
-    let expected_path = expected_request_path(bus, &handle_token)?;
-    let mut responses = subscribe_request_response(bus, portal_owner, &expected_path)
-        .await
-        .ok()?;
+    let mut responses = subscribe_request_response(bus, portal_owner).await.ok()?;
 
     let descriptions: Vec<(ShortcutAction, String)> = ShortcutAction::ALL
         .into_iter()
@@ -388,13 +422,16 @@ async fn bind_shortcuts(
         .await
         .ok()?;
     let actual_path: OwnedObjectPath = reply.body().deserialize().ok()?;
-    if actual_path.as_str() != expected_path {
-        responses = subscribe_request_response(bus, portal_owner, actual_path.as_str())
-            .await
-            .ok()?;
-    }
 
-    let (code, results) = wait_request_response(&mut responses, rx).await?;
+    let (code, results) = wait_request_response(
+        &mut responses,
+        owner_changes,
+        dest,
+        portal_owner,
+        actual_path.as_str(),
+        rx,
+    )
+    .await?;
     Some(match code {
         0 => BindOutcome::Bound(extract_shortcuts_from_results(&results)),
         1 => BindOutcome::Declined,
@@ -438,15 +475,32 @@ async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjec
         .await;
 }
 
+async fn subscribe_owner_changes(bus: &Connection, dest: &str) -> zbus::Result<MessageStream> {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .arg(0, dest)?
+        .build();
+    MessageStream::for_match_rule(rule, bus, None).await
+}
+
+fn owner_lost_in_message(msg: &Message, dest: &str, expected_owner: &str) -> bool {
+    let Ok((name, old_owner, new_owner)) = msg.body().deserialize::<(String, String, String)>()
+    else {
+        return false;
+    };
+    name == dest && old_owner == expected_owner && new_owner != expected_owner
+}
+
 async fn subscribe_request_response(
     bus: &Connection,
     portal_owner: &str,
-    request_path: &str,
 ) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender(portal_owner)?
-        .path(request_path)?
         .interface(REQUEST_IFACE)?
         .member("Response")?
         .build();
@@ -468,20 +522,37 @@ async fn subscribe_portal_signals(
 
 async fn wait_request_response(
     responses: &mut MessageStream,
+    owner_changes: &mut MessageStream,
+    dest: &str,
+    portal_owner: &str,
+    request_path: &str,
     rx: &async_channel::Receiver<Command>,
 ) -> Option<(u32, HashMap<String, OwnedValue>)> {
     loop {
-        match select_either(next_message(responses), rx.recv()).await {
-            Either::Left(Some(Ok(msg))) => {
-                if let Ok(parsed) = msg
-                    .body()
-                    .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+        let bus_event = select_either(next_message(responses), next_message(owner_changes));
+        match select_either(bus_event, rx.recv()).await {
+            Either::Left(Either::Left(Some(Ok(msg)))) => {
+                let path_matches = msg
+                    .header()
+                    .path()
+                    .is_some_and(|path| path.as_str() == request_path);
+                if path_matches
+                    && let Ok(parsed) = msg
+                        .body()
+                        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
                 {
                     return Some(parsed);
                 }
             }
-            Either::Left(Some(Err(_))) | Either::Right(Ok(Command::Configure { .. })) => {}
-            Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => return None,
+            Either::Left(Either::Right(Some(Ok(msg)))) => {
+                if owner_lost_in_message(&msg, dest, portal_owner) {
+                    return None;
+                }
+            }
+            Either::Left(Either::Left(Some(Err(_))) | Either::Right(Some(Err(_))))
+            | Either::Right(Ok(Command::Configure { .. })) => {}
+            Either::Left(Either::Left(None) | Either::Right(None))
+            | Either::Right(Ok(Command::Shutdown) | Err(_)) => return None,
         }
     }
 }
@@ -534,15 +605,6 @@ fn handle_portal_signal(
 fn next_token(prefix: &str) -> String {
     let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}_{}_{}", std::process::id(), seq)
-}
-
-fn expected_request_path(bus: &Connection, token: &str) -> Option<String> {
-    let sender = bus
-        .unique_name()?
-        .as_str()
-        .trim_start_matches(':')
-        .replace('.', "_");
-    Some(format!("{PORTAL_PATH}/request/{sender}/{token}"))
 }
 
 fn extract_session_handle(results: &HashMap<String, OwnedValue>) -> Option<OwnedObjectPath> {
