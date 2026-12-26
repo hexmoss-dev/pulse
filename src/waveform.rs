@@ -24,6 +24,9 @@ pub const WAVEFORM_BINS: usize = 128;
 const BLOCK_FRAMES: usize = 256;
 /// Skip isolated corrupt frames while stopping hangs on malformed files.
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
+/// 128 `f32` bins plus stamp and path serialize to ~2 KiB; 64 KiB covers long
+/// paths while bounding cache reads.
+const MAX_WAVEFORM_CACHE_BYTES: u64 = 64 * 1024;
 
 /// Computed waveform amplitude envelope (`0.0..=1.0` per bin) and decoded duration.
 #[derive(Debug, Clone, PartialEq)]
@@ -261,8 +264,17 @@ fn cache_path(cache_dir: &Path, path: &Path) -> PathBuf {
 }
 
 fn read_cached(cache_file: &Path, path: &Path, stamp: FileStamp) -> Option<Waveform> {
-    let text = fs::read_to_string(cache_file).ok()?;
-    let cached: CachedWaveform = serde_json::from_str(&text).ok()?;
+    read_cached_bounded(cache_file, path, stamp, MAX_WAVEFORM_CACHE_BYTES)
+}
+
+fn read_cached_bounded(
+    cache_file: &Path,
+    path: &Path,
+    stamp: FileStamp,
+    max_bytes: u64,
+) -> Option<Waveform> {
+    let bytes = crate::queue::persistence::read_regular_bounded(cache_file, max_bytes)?;
+    let cached: CachedWaveform = serde_json::from_slice(&bytes).ok()?;
     if cached.path != path.to_string_lossy()
         || cached.stamp != stamp
         || cached.bins.len() != WAVEFORM_BINS
