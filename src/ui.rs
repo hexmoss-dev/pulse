@@ -8,7 +8,7 @@ mod standalone;
 
 use std::time::Duration;
 
-use meridian_toolkit::{paint, prelude::*, style};
+use meridian_toolkit::{paint, prelude::*, style, toolbar_height};
 
 pub use self::deck::{placeholder_waveform_segments, waveform_segments};
 #[cfg(test)]
@@ -27,6 +27,8 @@ const DROP_INSET: f32 = 8.0;
 /// The main window's page: the deck, and the playlist docked under a hairline
 /// while it is shown in this window.
 pub fn page_content(pulse: &Pulse, cx: &Context) -> View<Message> {
+    let top_inset = toolbar_height(cx.style().corner_scale);
+    let bottom_clearance = cx.bottom_clearance();
     let mut parts = vec![deck::deck(pulse, cx)];
     if pulse.playlist_docked() {
         let hairline = empty()
@@ -36,9 +38,13 @@ pub fn page_content(pulse: &Pulse, cx: &Context) -> View<Message> {
         #[cfg(test)]
         let hairline = hairline.on_placed(|at| Message::TestPlaced("hairline", at));
         parts.push(hairline);
-        parts.push(playlist::docked_panel(pulse));
+        parts.push(playlist::docked_panel(pulse, bottom_clearance));
     }
-    let mut layers: Vec<View<Message>> = vec![column(parts).expand().into()];
+    let body = column(parts).expand().margin(Insets {
+        top: top_inset,
+        ..Insets::default()
+    });
+    let mut layers: Vec<View<Message>> = vec![body.into()];
     if pulse.drop_state == DropState::HoveringPlayer {
         layers.push(drop_halo(cx));
     }

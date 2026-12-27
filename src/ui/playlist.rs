@@ -15,9 +15,6 @@ pub const PLAYLIST_DRAG: &str = "org.hexmoss.Pulse.playlist";
 /// Tint of a chosen row, the selection accent share.
 const SELECTED_TINT: f32 = 0.3;
 const LIST_SIDES: f32 = 12.0;
-/// Room under the last row while choosing rows: the action pill is 60 px
-/// tall and floats 30 px over the window's bottom.
-const PILL_CLEARANCE: f32 = 102.0;
 /// Trailing space on lifted multi-row previews so durations clear the count badge.
 const BADGE_CLEARANCE: f32 = 32.0;
 /// Measured two-line track row height at default text scale plus the 1 px card
@@ -169,7 +166,7 @@ fn build_docked_header(state: &DockedHeaderMemo) -> View<Message> {
 
 /// The playlist under the deck: its header, dragged off the window to detach
 /// it, over its rows.
-pub fn docked_panel(pulse: &Pulse) -> View<Message> {
+pub fn docked_panel(pulse: &Pulse, bottom_clearance: f32) -> View<Message> {
     let header = memo(
         DockedHeaderMemo {
             key: DockedHeaderKey {
@@ -182,7 +179,9 @@ pub fn docked_panel(pulse: &Pulse) -> View<Message> {
         },
         build_docked_header,
     );
-    col![header, docked_track_list(pulse)].expand().into()
+    col![header, docked_track_list(pulse, bottom_clearance)]
+        .expand()
+        .into()
 }
 
 /// The detached window's page: an opaque pinned header over scrolled rows that
@@ -402,28 +401,31 @@ pub fn track_list_memo(pulse: &Pulse) -> TrackListMemo {
     built
 }
 
-fn docked_track_list(pulse: &Pulse) -> View<Message> {
+fn docked_track_list(pulse: &Pulse, bottom_clearance: f32) -> View<Message> {
     if pulse.queue.is_empty() {
         return empty_playlist_label()
-            .margin(Insets::all(LIST_SIDES))
+            .margin(Insets {
+                top: LIST_SIDES,
+                right: LIST_SIDES,
+                bottom: bottom_clearance + LIST_SIDES,
+                left: LIST_SIDES,
+            })
             .into();
     }
-    let bottom = if pulse.selecting {
-        PILL_CLEARANCE
-    } else {
-        LIST_SIDES
-    };
-    scroll(
+    let scroller = scroll(
         Axis::Down,
         memo(track_list_memo(pulse), build_track_card).margin(Insets {
             top: 0.0,
             right: LIST_SIDES,
-            bottom,
+            bottom: 0.0,
             left: LIST_SIDES,
         }),
     )
-    .expand()
-    .into()
+    .scroll_insets(0.0, bottom_clearance + LIST_SIDES)
+    .expand();
+    #[cfg(test)]
+    let scroller = scroller.on_placed(|at| Message::TestPlaced("docked-scroller", at));
+    scroller.into()
 }
 
 fn build_track_card(data: &TrackListMemo) -> View<Message> {
