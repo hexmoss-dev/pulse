@@ -22,6 +22,7 @@ action-hide-playlist = Скрыть список воспроизведения
 action-detach-playlist = Открепить список воспроизведения
 action-attach-playlist = Прикрепить список воспроизведения
 action-select-tracks = Выбрать треки
+action-jump-to-current = Перейти к текущему треку
 action-done = Готово
 action-cancel = Отмена
 action-quit = Выйти

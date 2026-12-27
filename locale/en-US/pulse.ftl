@@ -22,6 +22,7 @@ action-hide-playlist = Hide Playlist
 action-detach-playlist = Detach Playlist
 action-attach-playlist = Attach Playlist
 action-select-tracks = Select Tracks
+action-jump-to-current = Jump to Current Track
 action-done = Done
 action-cancel = Cancel
 action-quit = Quit

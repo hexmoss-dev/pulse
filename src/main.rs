@@ -225,6 +225,7 @@ pub enum Message {
     SelectTrack(u64),
     SelectAdjacent(isize),
     PlaySelected,
+    ScrollToCurrentTrack,
     ToggleSelecting,
     SetSelecting(bool),
     RemoveTrack(u64),
@@ -262,7 +263,8 @@ pub enum Message {
     DeckSized(f32),
     WindowChanged(WindowGeometry),
     PlaylistWindowChanged(WindowGeometry),
-    PlaylistWindowScrolled(bool),
+    DockedPlaylistScrollBounds(ScrollBounds),
+    PlaylistWindowScrollBounds(ScrollBounds),
     SetPreferencesOpen(bool),
     SpectrumTick,
     Activate(Option<String>),
@@ -346,6 +348,11 @@ pub struct Pulse {
     pub(crate) suspended: bool,
     pub(crate) playlist_suspended: bool,
     pub(crate) playlist_window_scrolled: bool,
+    pub(crate) scroll_request_seq: u64,
+    pub(crate) docked_scroll_request: Option<u64>,
+    pub(crate) detached_scroll_request: Option<u64>,
+    pub(crate) docked_scroll_bounds: Option<ScrollBounds>,
+    pub(crate) detached_scroll_bounds: Option<ScrollBounds>,
     #[cfg(test)]
     pub(crate) test_places: HashMap<&'static str, Placed>,
     #[cfg(test)]
@@ -523,6 +530,11 @@ impl Pulse {
             suspended: false,
             playlist_suspended: false,
             playlist_window_scrolled: false,
+            scroll_request_seq: 0,
+            docked_scroll_request: None,
+            detached_scroll_request: None,
+            docked_scroll_bounds: None,
+            detached_scroll_bounds: None,
             #[cfg(test)]
             test_places: HashMap::new(),
             #[cfg(test)]
@@ -794,6 +806,7 @@ impl Pulse {
             }
             Message::SelectAdjacent(delta) => return self.select_adjacent(delta),
             Message::PlaySelected => return self.play_selected(),
+            Message::ScrollToCurrentTrack => return self.scroll_to_current_track(),
             Message::ToggleSelecting => return self.set_selecting(!self.selecting),
             Message::SetSelecting(selecting) => return self.set_selecting(selecting),
             Message::RemoveTrack(id) => return self.remove_tracks(&[id]),

@@ -409,3 +409,138 @@ fn docked_playlist_selection_pill_floats_over_scrolled_tracks() {
         pill.rect
     );
 }
+
+#[test]
+fn playing_track_scroll_offset_centers_target_and_clamps_to_bounds() {
+    use meridian_toolkit::ScrollBounds;
+
+    assert_eq!(ui::playing_track_scroll_offset(0, 0, None, 12.0), 0.0);
+    assert_eq!(ui::playing_track_scroll_offset(0, 200, None, 12.0), 0.0);
+
+    // Fallback without measured bounds uses the virtualized slot stride.
+    let unmeasured = ui::playing_track_scroll_offset(10, 200, None, 12.0);
+    assert!(
+        unmeasured > 400.0 && unmeasured < 600.0,
+        "expected unmeasured offset for index 10 around ~480-490 px, got {unmeasured}"
+    );
+
+    // With measured ScrollBounds (100 rows * 50 px = 5000 px card + 12 px bottom inset).
+    let bounds = ScrollBounds::default()
+        .viewport(400.0)
+        .content(5012.0)
+        .max_offset(4612.0);
+    // Row 50 center = 50.5 * 50 = 2525; usable viewport = 400 - 12 = 388 => 2525 - 194 = 2331.
+    let centered = ui::playing_track_scroll_offset(50, 100, Some(bounds), 12.0);
+    assert!(
+        (centered - 2331.0).abs() <= 0.5,
+        "expected centered offset 2331.0, got {centered}"
+    );
+
+    // Larger bottom clearance shifts the unobstructed viewport center upward.
+    let pill_bounds = ScrollBounds::default()
+        .viewport(400.0)
+        .content(5114.0)
+        .max_offset(4714.0);
+    // Usable viewport = 400 - 114 = 286 => 2525 - 143 = 2382.
+    let with_pill = ui::playing_track_scroll_offset(50, 100, Some(pill_bounds), 114.0);
+    assert!(
+        (with_pill - 2382.0).abs() <= 0.5,
+        "expected pill-adjusted centered offset 2382.0, got {with_pill}"
+    );
+
+    // Last row clamps cleanly to max_offset instead of overshooting.
+    let last = ui::playing_track_scroll_offset(99, 100, Some(bounds), 12.0);
+    assert!(
+        (last - 4612.0).abs() <= 0.5,
+        "expected clamped 4612.0, got {last}"
+    );
+}
+
+#[test]
+fn jump_to_current_track_scrolls_docked_and_detached_views_and_disables_when_idle() {
+    let empty_dir = tempfile::tempdir().unwrap();
+
+    // Idle empty playlist shows Jump to Current Track disabled and ignores ScrollToCurrentTrack.
+    let mut empty_driver = new_driver_sized(empty_dir.path(), 360.0, 720.0);
+    empty_driver.shortcut("F8");
+    empty_driver.settle();
+    assert!(empty_driver.shows("Jump to Current Track"));
+    empty_driver.send(Message::ScrollToCurrentTrack);
+    assert_eq!(empty_driver.with(|p| p.scroll_request_seq), 0);
+    assert_eq!(empty_driver.with(|p| p.docked_scroll_request), None);
+
+    // Large docked playlist: activate track 300 while scrolled at top, then press jump button.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 600);
+    driver.send(Message::SelectTrack(ids[300]));
+    driver.settle();
+    assert!(
+        !driver.with(|p| p.test_row_places.borrow().contains_key(&ids[300])),
+        "track 300 row must start off-screen before jumping"
+    );
+
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.press("Jump to Current Track");
+    driver.settle();
+    assert_eq!(driver.with(|p| p.scroll_request_seq), 1);
+    assert_eq!(driver.with(|p| p.docked_scroll_request), Some(1));
+    let scroller = driver.with(|p| p.test_places["docked-scroller"]);
+    let bounds = driver.with(|p| p.docked_scroll_bounds);
+    let jumped_row = row_place(&driver, ids[300]);
+    assert!(
+        jumped_row.y >= scroller.y - 0.5
+            && jumped_row.y + jumped_row.height <= scroller.y + scroller.height + 0.5,
+        "docked jump left active track {jumped_row:?} outside viewport {scroller:?}; bounds={bounds:?}"
+    );
+
+    // Scrolling away and pressing Jump to Current Track again bumps generation and returns to it.
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.scroll(-20_000.0);
+    driver.settle();
+    assert!(!driver.with(|p| p.test_row_places.borrow().contains_key(&ids[300])));
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.press("Jump to Current Track");
+    driver.settle();
+    assert_eq!(driver.with(|p| p.scroll_request_seq), 2);
+    assert_eq!(driver.with(|p| p.docked_scroll_request), Some(2));
+    let jumped_again = row_place(&driver, ids[300]);
+    assert!(
+        jumped_again.y >= scroller.y - 0.5
+            && jumped_again.y + jumped_again.height <= scroller.y + scroller.height + 0.5,
+        "second docked jump left active track {jumped_again:?} outside viewport {scroller:?}"
+    );
+
+    // Detaching clears docked request without leaking a stale scroll to the detached window.
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.press("Detach Playlist");
+    driver.settle();
+    assert_eq!(driver.with(|p| p.docked_scroll_request), None);
+    assert_eq!(driver.with(|p| p.detached_scroll_request), None);
+    assert!(driver.shows("Jump to Current Track"));
+    assert!(
+        !driver.with(|p| p.test_row_places.borrow().contains_key(&ids[300])),
+        "newly detached playlist starts at top without stale docked jump"
+    );
+
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.press("Jump to Current Track");
+    driver.settle();
+    assert_eq!(driver.with(|p| p.scroll_request_seq), 3);
+    assert_eq!(driver.with(|p| p.detached_scroll_request), Some(3));
+    let detached_scroller = driver.with(|p| p.test_places["playlist-scroller"]);
+    let detached_row = row_place(&driver, ids[300]);
+    assert!(
+        detached_row.y >= detached_scroller.y - 0.5
+            && detached_row.y + detached_row.height
+                <= detached_scroller.y + detached_scroller.height + 0.5,
+        "detached jump left active track {detached_row:?} outside viewport {detached_scroller:?}"
+    );
+
+    // Clearing the queue resets scroll requests and disables jumping when idle.
+    driver.press("Clear Playlist");
+    driver.press("Clear");
+    driver.settle();
+    assert_eq!(driver.with(|p| p.detached_scroll_request), None);
+    driver.send(Message::ScrollToCurrentTrack);
+    assert_eq!(driver.with(|p| p.scroll_request_seq), 3);
+}
