@@ -135,6 +135,7 @@ pub enum GlobalShortcutsEvent {
     Unavailable,
     Activated(ShortcutAction),
     Deactivated(ShortcutAction),
+    ConfigureFailed(String),
 }
 
 enum Command {
@@ -299,7 +300,11 @@ async fn run_portal_loop(
             }
             Either::Right(Ok(Command::Configure { parent_window })) => {
                 if version >= CONFIGURE_MIN_VERSION {
-                    configure_shortcuts(&bus, &dest, &session_handle, &parent_window).await;
+                    if let Err(error) =
+                        configure_shortcuts(&bus, &dest, &session_handle, &parent_window).await
+                    {
+                        on_event(GlobalShortcutsEvent::ConfigureFailed(error.to_string()));
+                    }
                 } else {
                     tracing::debug!(
                         "ConfigureShortcuts skipped: portal version {version} < {CONFIGURE_MIN_VERSION}"
@@ -447,7 +452,7 @@ async fn configure_shortcuts(
     dest: &str,
     session_handle: &OwnedObjectPath,
     parent_window: &str,
-) {
+) -> zbus::Result<()> {
     let options: HashMap<&str, Value<'_>> = HashMap::new();
     if let Err(error) = bus
         .call_method(
@@ -460,7 +465,9 @@ async fn configure_shortcuts(
         .await
     {
         tracing::warn!("GlobalShortcuts.ConfigureShortcuts failed: {error}");
+        return Err(error);
     }
+    Ok(())
 }
 
 async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjectPath) {

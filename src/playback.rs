@@ -549,6 +549,11 @@ impl Pulse {
             }
             GlobalShortcutsEvent::Activated(action) => self.apply_shortcut_action(action),
             GlobalShortcutsEvent::Deactivated(_) => false,
+            GlobalShortcutsEvent::ConfigureFailed(error) => {
+                self.undo_toast = None;
+                self.show_toast(tr!("toast-cannot-configure-shortcuts", error = error));
+                true
+            }
         }
     }
 
