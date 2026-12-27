@@ -23,6 +23,8 @@ use crate::queue::RepeatMode;
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const PRIMARY_BUS_NAME: &str = "org.mpris.MediaPlayer2.pulse";
 const APP_DESKTOP_ENTRY: &str = "org.hexmoss.Pulse";
+/// Bounds D-Bus `OpenUri` payloads to normal local `file://` URI lengths.
+const MAX_OPEN_URI_BYTES: usize = 4096;
 
 /// Commands delivered from external MPRIS controllers (shell media controls,
 /// lock screen, media keys) into the Pulse application loop.
@@ -396,6 +398,10 @@ impl PlayerIface {
     }
 
     fn seek(&self, offset: i64) {
+        let current = self.shared.snapshot();
+        if !current.has_track() || current.duration.is_zero() {
+            return;
+        }
         self.shared.emit(MprisCommand::SeekOffsetUs(offset));
     }
 
@@ -405,16 +411,24 @@ impl PlayerIface {
     )]
     fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
         let current = self.shared.snapshot();
-        if track_id.as_str() != current.object_path().as_str() || position < 0 {
+        if !current.has_track()
+            || current.duration.is_zero()
+            || track_id.as_str() != current.object_path().as_str()
+            || position < 0
+        {
             return;
         }
-        self.shared
-            .emit(MprisCommand::SetPosition(Duration::from_micros(
-                position as u64,
-            )));
+        let target = Duration::from_micros(position as u64);
+        if target > current.duration {
+            return;
+        }
+        self.shared.emit(MprisCommand::SetPosition(target));
     }
 
     fn open_uri(&self, uri: &str) {
+        if uri.len() > MAX_OPEN_URI_BYTES || uri.contains('\0') || !uri.starts_with("file://") {
+            return;
+        }
         self.shared.emit(MprisCommand::OpenUri(uri.to_owned()));
     }
 
