@@ -2,6 +2,7 @@
 //! via Symphonia, with clean filename fallbacks and on-disk cover caching for MPRIS.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -22,6 +23,11 @@ use crate::library::{fallback_title, stable_hash};
 /// Cap embedded cover art at 8 MiB to bound memory usage on malformed tags.
 const MAX_COVER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+/// Bounds worker-local cover dedup entries during large album imports.
+pub const MAX_BATCH_COVER_DEDUP: usize = 32;
+
+/// Worker-local map reusing cover bytes and cached paths across tracks in an album.
+pub type CoverDedupCache = HashMap<u64, (Arc<[u8]>, Option<PathBuf>)>;
 
 /// Embedded cover art bytes and MIME type.
 #[derive(Debug, Clone)]
@@ -56,14 +62,33 @@ impl TrackMeta {
 
 /// Reads tags, duration, and embedded cover art from `path`.
 /// Falls back cleanly to filename-derived title when tags are absent or unreadable.
+#[cfg(test)]
 pub fn read_track_meta(path: &Path, cache_dir: Option<&Path>) -> TrackMeta {
-    match probe_track_meta(path, cache_dir) {
+    match probe_track_meta(path, cache_dir, None) {
         Some(meta) => meta,
         None => TrackMeta::fallback(path),
     }
 }
 
-fn probe_track_meta(path: &Path, cache_dir: Option<&Path>) -> Option<TrackMeta> {
+/// Reads track metadata while deduplicating identical embedded cover art
+/// against `seen` so album batches share one `Arc<[u8]>` and skip repeated
+/// cover-cache filesystem checks.
+pub fn read_track_meta_dedup(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    seen: &mut CoverDedupCache,
+) -> TrackMeta {
+    match probe_track_meta(path, cache_dir, Some(seen)) {
+        Some(meta) => meta,
+        None => TrackMeta::fallback(path),
+    }
+}
+
+fn probe_track_meta(
+    path: &Path,
+    cache_dir: Option<&Path>,
+    seen: Option<&mut CoverDedupCache>,
+) -> Option<TrackMeta> {
     let file = crate::library::open_regular_file(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
@@ -80,7 +105,7 @@ fn probe_track_meta(path: &Path, cache_dir: Option<&Path>) -> Option<TrackMeta> 
 
     let mut extracted = ExtractedTags::default();
     extracted.absorb_log(format.metadata());
-    Some(extracted.into_track_meta(path, duration, cache_dir))
+    Some(extracted.into_track_meta(path, duration, cache_dir, seen))
 }
 
 fn probe_track_duration(tracks: &[Track]) -> Option<Duration> {
@@ -105,7 +130,7 @@ struct ExtractedTags {
     artist: Option<String>,
     album_artist: Option<String>,
     album: Option<String>,
-    cover: Option<(Vec<u8>, String)>,
+    cover: Option<(Arc<[u8]>, String)>,
     cover_is_front: bool,
 }
 
@@ -165,7 +190,7 @@ impl ExtractedTags {
         let is_front = visual.usage == Some(StandardVisualKey::FrontCover);
         if self.cover.is_none() || (is_front && !self.cover_is_front) {
             self.cover = Some((
-                visual.data.to_vec(),
+                Arc::from(visual.data.as_ref()),
                 visual.media_type.clone().unwrap_or_default(),
             ));
             self.cover_is_front = is_front;
@@ -177,6 +202,7 @@ impl ExtractedTags {
         path: &Path,
         duration: Option<Duration>,
         cache_dir: Option<&Path>,
+        seen: Option<&mut CoverDedupCache>,
     ) -> TrackMeta {
         let title = self
             .title
@@ -189,10 +215,30 @@ impl ExtractedTags {
         let album = self.album.filter(|text| !text.trim().is_empty());
         let cover = self.cover.map(|(bytes, mime)| {
             let content_hash = stable_hash(&bytes);
+            if let Some(cache) = seen {
+                if let Some((shared_bytes, cached_path)) = cache.get(&content_hash) {
+                    return CoverArt {
+                        bytes: Arc::clone(shared_bytes),
+                        content_hash,
+                        cached_path: cached_path.clone(),
+                    };
+                }
+                let cached_path =
+                    cache_dir.and_then(|dir| write_cover_cache(dir, content_hash, &mime, &bytes));
+                if cache.len() >= MAX_BATCH_COVER_DEDUP {
+                    cache.clear();
+                }
+                cache.insert(content_hash, (Arc::clone(&bytes), cached_path.clone()));
+                return CoverArt {
+                    bytes,
+                    content_hash,
+                    cached_path,
+                };
+            }
             let cached_path =
                 cache_dir.and_then(|dir| write_cover_cache(dir, content_hash, &mime, &bytes));
             CoverArt {
-                bytes: Arc::from(bytes),
+                bytes,
                 content_hash,
                 cached_path,
             }

@@ -145,12 +145,13 @@ impl Pulse {
         let cancel = Arc::clone(&self.meta_cancel);
         let remote = self.sender.remote();
         meridian_loop::spawn_off_thread(move || {
+            let mut seen_covers = metadata::CoverDedupCache::new();
             let mut iter = items.into_iter();
             if let Some((id, path)) = iter.next() {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let meta = metadata::read_track_meta(&path, Some(&cache));
+                let meta = metadata::read_track_meta_dedup(&path, Some(&cache), &mut seen_covers);
                 if !remote.send(Message::MetaBatch(vec![(id, path, meta)])) {
                     return;
                 }
@@ -161,7 +162,7 @@ impl Pulse {
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
-                let meta = metadata::read_track_meta(&path, Some(&cache));
+                let meta = metadata::read_track_meta_dedup(&path, Some(&cache), &mut seen_covers);
                 chunk.push((id, path, meta));
                 if chunk.len() >= batch_limit {
                     batch_limit = META_BULK_BATCH_SIZE;

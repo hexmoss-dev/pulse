@@ -37,6 +37,30 @@ fn identical_embedded_covers_share_one_cached_file() {
 }
 
 #[test]
+fn dedup_batch_shares_cover_arc_and_cached_path_across_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cover = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut bytes = id3v2_tag(&[
+        id3v2_text_frame(*b"TIT2", "Album Track"),
+        id3v2_apic_frame("image/png", 3, &cover),
+    ]);
+    bytes.extend_from_slice(&test_flac_bytes(&[]));
+    let a = dir.path().join("01.flac");
+    let b = dir.path().join("02.flac");
+    fs::write(&a, &bytes).unwrap();
+    fs::write(&b, &bytes).unwrap();
+
+    let mut seen = CoverDedupCache::new();
+    let meta_a = read_track_meta_dedup(&a, Some(dir.path()), &mut seen);
+    let meta_b = read_track_meta_dedup(&b, Some(dir.path()), &mut seen);
+    let cover_a = meta_a.cover.expect("cover a");
+    let cover_b = meta_b.cover.expect("cover b");
+    assert!(Arc::ptr_eq(&cover_a.bytes, &cover_b.bytes));
+    assert_eq!(cover_a.cached_path, cover_b.cached_path);
+    assert_eq!(seen.len(), 1);
+}
+
+#[test]
 fn missing_or_untagged_file_falls_back_to_filename_stem() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("03 - Midnight Drive.wav");
