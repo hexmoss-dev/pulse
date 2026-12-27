@@ -59,3 +59,42 @@ fn refill_pending_pcm_marks_eof_when_pre_target_packets_end_before_target() {
     assert!(state.pending_pcm.is_empty());
     assert!(events.lock().expect("event lock").is_empty());
 }
+
+#[test]
+fn seek_track_preserves_buffered_pcm_and_eof_on_error() {
+    let bytes = mp3_frame(0).repeat(3);
+    let file = write_temp_mp3(&bytes);
+    let audio = DecodedAudio::open(file.path()).expect("opens mp3");
+    let mut state = WorkerState::new();
+    state.audio = Some(audio);
+    state.pending_pcm.extend([0.25_f32, -0.25, 0.5, -0.5]);
+    state.eof = true;
+    let shared = EngineShared::new();
+
+    seek_track(&mut state, &shared, Duration::from_secs(3_600));
+
+    assert!(
+        state.eof,
+        "failed seek must preserve eof state instead of resetting it"
+    );
+    assert_eq!(
+        state.pending_pcm.len(),
+        4,
+        "failed seek must preserve buffered PCM"
+    );
+}
+
+#[test]
+fn push_chunk_discards_trailing_subframe_remnant_at_eof() {
+    let mut state = WorkerState::new();
+    state.output_spec = (48_000, 2);
+    state.eof = true;
+    state.pending_pcm.push_back(0.5_f32);
+    let shared = EngineShared::new();
+
+    assert!(!push_chunk_to_output(&mut state, &shared));
+    assert!(
+        state.pending_pcm.is_empty(),
+        "trailing partial frame at EOF must clear so TrackEnded can fire"
+    );
+}
