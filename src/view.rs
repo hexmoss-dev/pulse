@@ -32,6 +32,8 @@ impl Pulse {
             tr!("action-show-playlist")
         };
         Page::new(ui::page_content(self, cx))
+            .under_toolbar()
+            .scrolled_past_top(false)
             .action(add_button())
             .action(
                 icon_button("view-list-symbolic", toggle_label)

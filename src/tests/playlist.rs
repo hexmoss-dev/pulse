@@ -349,3 +349,63 @@ fn virtualized_playlist_preserves_focus_and_selection_without_cloning_items_on_t
         "focus must survive pointer drag reorder of a sibling row"
     );
 }
+
+#[test]
+fn docked_playlist_selection_pill_floats_over_scrolled_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 30);
+
+    let deck_before = driver.with(|p| p.test_places["deck"]);
+    driver.press("Select Tracks");
+    driver.settle();
+    assert!(driver.with(|p| p.selecting));
+    assert!(driver.shows("Done"));
+
+    let deck_after = driver.with(|p| p.test_places["deck"]);
+    let toolbar_h = driver.with(|p| p.toolbar_height.get());
+    assert!(
+        (deck_after.y - toolbar_h).abs() <= 0.5
+            && (deck_after.y - deck_before.y).abs() <= 0.5
+            && (deck_after.height - deck_before.height).abs() <= 0.5,
+        "deck geometry shifted under selection pill: before={deck_before:?}, after={deck_after:?}, toolbar_h={toolbar_h}"
+    );
+
+    let scroller = driver.with(|p| p.test_places["docked-scroller"]);
+    assert!(
+        scroller.y + scroller.height >= 720.0 - 0.5,
+        "docked scroller {scroller:?} clipped above the selection pill instead of filling to the window bottom"
+    );
+
+    // Mid-list rows flow behind the floating bottom pill region without mounting a toolbar band.
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.scroll(120.0);
+    assert!(
+        driver
+            .drawn_background_of_key("scrolled-header-band")
+            .is_none(),
+        "docked playlist scroll must not mount toolbar scrolled-header-band"
+    );
+    let extends_behind_pill = driver.with(|p| {
+        p.test_row_places
+            .borrow()
+            .values()
+            .any(|at| at.y + at.height > 720.0 - 80.0)
+    });
+    assert!(
+        extends_behind_pill,
+        "scrolled tracks must flow into the bottom region behind the floating selection pill"
+    );
+
+    // Scrolling to the end clears the last row above the floating action pill.
+    let pill = driver
+        .drawn_background_of_key("pill")
+        .expect("selection action pill background drawn");
+    driver.with(|p| p.test_row_places.borrow_mut().clear());
+    driver.scroll(10_000.0);
+    let last_row = row_place(&driver, ids[29]);
+    assert!(
+        last_row.y + last_row.height <= pill.rect.y + 0.5,
+        "last track {last_row:?} stayed obscured behind selection pill {:?}",
+        pill.rect
+    );
+}
