@@ -109,25 +109,51 @@ pub fn playlist_title(pulse: &Pulse) -> String {
     }
 }
 
-/// The playlist under the deck: its header, dragged off the window to detach
-/// it, over its rows.
-pub fn docked_panel(pulse: &Pulse) -> View<Message> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DockedHeaderKey {
+    selecting: bool,
+    selected_count: usize,
+    queue_len: usize,
+}
+
+#[derive(Clone)]
+struct DockedHeaderMemo {
+    key: DockedHeaderKey,
+    #[cfg(test)]
+    built: Rc<Cell<usize>>,
+}
+
+impl PartialEq for DockedHeaderMemo {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+fn build_docked_header(state: &DockedHeaderMemo) -> View<Message> {
+    #[cfg(test)]
+    state.built.set(state.built.get() + 1);
+    let title = if state.key.selecting {
+        tr!("playlist-selected-count", count = state.key.selected_count)
+    } else {
+        tr!("playlist-heading")
+    };
+    let has_items = state.key.queue_len > 0;
     let heading = col![
-        label(playlist_title(pulse))
+        label(title)
             .font(Font::HEADING)
             .ellipsize()
             .align(Align::Start, Align::Center),
-        label(tr!("queue-track-count", count = pulse.queue.len()))
+        label(tr!("queue-track-count", count = state.key.queue_len))
             .font(Font::SMALL)
             .opacity(style::DIM)
             .align(Align::Start, Align::Center),
     ]
     .spacing(2.0)
     .expand_width();
-    let header = row![
+    row![
         heading,
-        select_toggle(pulse, true),
-        clear_button(!pulse.queue.is_empty()),
+        select_toggle_from(state.key.selecting, has_items, true),
+        clear_button(has_items),
         icon_button("window-new-symbolic", tr!("action-detach-playlist"))
             .flat()
             .on_press(Message::SetPlaylistDetached(true)),
@@ -137,7 +163,25 @@ pub fn docked_panel(pulse: &Pulse) -> View<Message> {
     .padding(Insets::xy(LIST_SIDES + 4.0, 8.0))
     .cursor(Cursor::Grab)
     .draggable_internal(PLAYLIST_DRAG, drag_preview)
-    .detaches(Message::DetachCarried);
+    .detaches(Message::DetachCarried)
+    .into()
+}
+
+/// The playlist under the deck: its header, dragged off the window to detach
+/// it, over its rows.
+pub fn docked_panel(pulse: &Pulse) -> View<Message> {
+    let header = memo(
+        DockedHeaderMemo {
+            key: DockedHeaderKey {
+                selecting: pulse.selecting,
+                selected_count: pulse.selected_ids().len(),
+                queue_len: pulse.queue.len(),
+            },
+            #[cfg(test)]
+            built: Rc::clone(&pulse.test_docked_header_built),
+        },
+        build_docked_header,
+    );
     col![header, docked_track_list(pulse)].expand().into()
 }
 
@@ -285,9 +329,13 @@ fn drag_preview(_: &DragPreview) -> View<Message> {
 }
 
 pub fn select_toggle(pulse: &Pulse, flat: bool) -> Button<Message> {
+    select_toggle_from(pulse.selecting, !pulse.queue.is_empty(), flat)
+}
+
+fn select_toggle_from(selecting: bool, enabled: bool, flat: bool) -> Button<Message> {
     let button = icon_button("selection-mode-symbolic", tr!("action-select-tracks"))
-        .active(pulse.selecting)
-        .enabled(!pulse.queue.is_empty())
+        .active(selecting)
+        .enabled(enabled)
         .on_press(Message::ToggleSelecting);
     if flat { button.flat() } else { button }
 }

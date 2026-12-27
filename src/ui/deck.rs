@@ -1,7 +1,9 @@
 //! The player deck: the track playing, a live spectrum over the whole-track
 //! waveform seek bar, transport, and volume, compact at every window size.
 
-use std::time::Duration;
+#[cfg(test)]
+use std::cell::Cell;
+use std::{rc::Rc, sync::Arc, time::Duration};
 
 use meridian_toolkit::{paint, prelude::*, style};
 
@@ -35,8 +37,8 @@ pub fn deck(pulse: &Pulse, cx: &Context) -> View<Message> {
     let stacked = cx
         .size()
         .is_some_and(|(width, _)| width < CONTROLS_WRAP_WIDTH);
-    let content = match pulse.queue.current() {
-        Some(track) => track_deck(pulse, track, stacked),
+    let content = match pulse.queue.current_rc() {
+        Some(track) => track_deck(pulse, &track, stacked),
         None => empty_deck(),
     };
     let deck = col![content]
@@ -67,25 +69,119 @@ fn empty_deck() -> View<Message> {
     .into()
 }
 
-fn track_deck(pulse: &Pulse, track: &QueueItem, stacked: bool) -> View<Message> {
-    let controls: View<Message> = if stacked {
-        col![
-            transport_bar(pulse).align(Align::Center, Align::Center),
-            volume_bar(pulse),
-        ]
-        .spacing(8.0)
-        .align(Align::Fill, Align::Center)
-        .into()
-    } else {
-        row![transport_bar(pulse), volume_bar(pulse).expand_width()]
-            .spacing(12.0)
-            .align(Align::Fill, Align::Center)
-            .into()
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NowPlayingKey {
+    track_id: u64,
+    queue_rev: u64,
+    cover_hash: Option<u64>,
+    stop_after_current: bool,
+}
+
+#[derive(Clone)]
+struct NowPlayingMemo {
+    key: NowPlayingKey,
+    track: Rc<QueueItem>,
+    cover_bytes: Option<Arc<[u8]>>,
+    #[cfg(test)]
+    built: Rc<Cell<usize>>,
+}
+
+impl PartialEq for NowPlayingMemo {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WaveformBarsKey {
+    segments_ptr: usize,
+    segments_len: usize,
+    split_bars: usize,
+}
+
+#[derive(Clone)]
+struct WaveformBarsMemo {
+    key: WaveformBarsKey,
+    segments: Rc<[Segment]>,
+    #[cfg(test)]
+    built: Rc<Cell<usize>>,
+}
+
+impl PartialEq for WaveformBarsMemo {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "memo key mirrors independent transport and volume button states"
+)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ControlsKey {
+    stacked: bool,
+    is_playing: bool,
+    shuffle: bool,
+    can_step_previous: bool,
+    can_go_next: bool,
+    repeat: RepeatMode,
+    stop_after_current: bool,
+    muted: bool,
+    volume_bits: u32,
+}
+
+#[derive(Clone)]
+struct ControlsMemo {
+    key: ControlsKey,
+    #[cfg(test)]
+    built: Rc<Cell<usize>>,
+}
+
+impl PartialEq for ControlsMemo {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+fn track_deck(pulse: &Pulse, track: &Rc<QueueItem>, stacked: bool) -> View<Message> {
+    let controls_memo = ControlsMemo {
+        key: ControlsKey {
+            stacked,
+            is_playing: pulse.is_playing(),
+            shuffle: pulse.queue.shuffle(),
+            can_step_previous: pulse.can_step_previous(),
+            can_go_next: pulse.queue.can_go_next(),
+            repeat: pulse.queue.repeat(),
+            stop_after_current: pulse.stop_after_current,
+            muted: pulse.muted,
+            volume_bits: pulse.volume.to_bits(),
+        },
+        #[cfg(test)]
+        built: Rc::clone(&pulse.test_controls_built),
+    };
+    let current_cover = pulse.current_cover();
+    let cover_hash = current_cover.and_then(|_| {
+        pulse
+            .covers
+            .get(&track.path)
+            .map(|cover| cover.content_hash)
+    });
+    let now_playing_memo = NowPlayingMemo {
+        key: NowPlayingKey {
+            track_id: track.id,
+            queue_rev: pulse.queue.revision(),
+            cover_hash,
+            stop_after_current: pulse.stop_after_current,
+        },
+        track: Rc::clone(track),
+        cover_bytes: current_cover.map(Arc::clone),
+        #[cfg(test)]
+        built: Rc::clone(&pulse.test_now_playing_built),
     };
     col![
-        now_playing(pulse, track),
+        memo(now_playing_memo, build_now_playing),
         audio_graph(pulse, track),
-        controls,
+        memo(controls_memo, build_controls),
     ]
     .spacing(12.0)
     .padding(Insets {
@@ -97,14 +193,37 @@ fn track_deck(pulse: &Pulse, track: &QueueItem, stacked: bool) -> View<Message> 
     .into()
 }
 
-fn now_playing(pulse: &Pulse, track: &QueueItem) -> View<Message> {
+fn build_controls(state: &ControlsMemo) -> View<Message> {
+    #[cfg(test)]
+    state.built.set(state.built.get() + 1);
+    let key = state.key;
+    if key.stacked {
+        col![
+            transport_bar(key).align(Align::Center, Align::Center),
+            volume_bar(key),
+        ]
+        .spacing(8.0)
+        .align(Align::Fill, Align::Center)
+        .into()
+    } else {
+        row![transport_bar(key), volume_bar(key).expand_width()]
+            .spacing(12.0)
+            .align(Align::Fill, Align::Center)
+            .into()
+    }
+}
+
+fn build_now_playing(state: &NowPlayingMemo) -> View<Message> {
+    #[cfg(test)]
+    state.built.set(state.built.get() + 1);
+    let track = &state.track;
     let subtitle = match (&track.artist, &track.album) {
         (Some(artist), Some(album)) => format!("{artist} · {album}"),
         (Some(artist), None) => artist.clone(),
         (None, Some(album)) => album.clone(),
         (None, None) => tr!("unknown-artist"),
     };
-    let armed = pulse.stop_after_current.then(|| {
+    let armed = state.key.stop_after_current.then(|| {
         let pill =
             badge(tr!("stop-after-badge"), BadgeKind::Accent).align(Align::End, Align::Center);
         #[cfg(test)]
@@ -123,7 +242,7 @@ fn now_playing(pulse: &Pulse, track: &QueueItem) -> View<Message> {
     .min_size(0.0, SUBTITLE_ROW_HEIGHT)
     .align(Align::Fill, Align::Center);
     let now_playing = row![
-        cover_card(pulse),
+        cover_card(state.cover_bytes.as_ref()),
         col![
             label(track.title.clone())
                 .font(Font::HEADING)
@@ -142,9 +261,9 @@ fn now_playing(pulse: &Pulse, track: &QueueItem) -> View<Message> {
     now_playing.into()
 }
 
-fn cover_card(pulse: &Pulse) -> View<Message> {
-    let inner: View<Message> = match pulse.current_cover() {
-        Some(bytes) => fitted_picture_bytes(std::sync::Arc::clone(bytes))
+fn cover_card(cover_bytes: Option<&Arc<[u8]>>) -> View<Message> {
+    let inner: View<Message> = match cover_bytes {
+        Some(bytes) => fitted_picture_bytes(Arc::clone(bytes))
             .min_size(COVER_SIDE, COVER_SIDE)
             .max_width(COVER_SIDE)
             .max_height(COVER_SIDE),
@@ -193,7 +312,13 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
     .align(Align::Fill, Align::Center);
     let graph = col![
         spectrum,
-        waveform_seek_bar(pulse.current_waveform_segments(), progress, duration),
+        waveform_seek_bar(
+            pulse.current_waveform_segments(),
+            progress,
+            duration,
+            #[cfg(test)]
+            Rc::clone(&pulse.test_waveform_bars_built),
+        ),
         times,
     ]
     .spacing(AUDIO_GRAPH_SPACING)
@@ -204,7 +329,7 @@ fn audio_graph(pulse: &Pulse, track: &QueueItem) -> View<Message> {
 }
 
 /// Precomputes normalized vertical bar segments for a track's waveform bins.
-pub fn waveform_segments(bins: &[f32]) -> Vec<Segment> {
+pub fn waveform_segments(bins: &[f32]) -> Rc<[Segment]> {
     let count = bins.len().max(1);
     let mut segments = Vec::with_capacity(count * 2);
     for idx in 0..count {
@@ -218,16 +343,35 @@ pub fn waveform_segments(bins: &[f32]) -> Vec<Segment> {
         segments.push(Segment::Move(x, 0.5 - half));
         segments.push(Segment::Line(x, 0.5 + half));
     }
-    segments
+    Rc::from(segments)
 }
 
 /// Precomputes placeholder bar segments shown while a track's waveform decodes.
-pub fn placeholder_waveform_segments() -> Vec<Segment> {
+pub fn placeholder_waveform_segments() -> Rc<[Segment]> {
     let bins = [PLACEHOLDER_BAR_LEVEL; WAVEFORM_BINS];
     waveform_segments(&bins)
 }
 
-fn waveform_seek_bar(all_segments: &[Segment], progress: f32, duration: Duration) -> View<Message> {
+fn build_waveform_bars(state: &WaveformBarsMemo) -> View<Message> {
+    #[cfg(test)]
+    state.built.set(state.built.get() + 1);
+    let split = (state.key.split_bars * 2).min(state.segments.len());
+    let played_segments = state.segments[..split].to_vec();
+    let unplayed_segments = state.segments[split..].to_vec();
+    overlay![
+        path(unplayed_segments, Trace::Line(2.5, Paint::Foreground(0.24))).expand(),
+        path(played_segments, Trace::Line(2.5, paint::ACCENT)).expand(),
+    ]
+    .expand()
+    .into()
+}
+
+fn waveform_seek_bar(
+    all_segments: Rc<[Segment]>,
+    progress: f32,
+    duration: Duration,
+    #[cfg(test)] bars_built: Rc<Cell<usize>>,
+) -> View<Message> {
     let progress = progress.clamp(0.0, 1.0);
     let count = (all_segments.len() / 2).max(1);
     let count_f = count as f32;
@@ -236,14 +380,20 @@ fn waveform_seek_bar(all_segments: &[Segment], progress: f32, duration: Duration
     } else {
         ((progress * count_f - 0.5).floor() as usize + 1).min(count)
     };
-    let split = (split_bars * 2).min(all_segments.len());
-    let played_segments = all_segments[..split].to_vec();
-    let unplayed_segments = all_segments[split..].to_vec();
+    let bars_memo = WaveformBarsMemo {
+        key: WaveformBarsKey {
+            segments_ptr: all_segments.as_ptr() as usize,
+            segments_len: all_segments.len(),
+            split_bars,
+        },
+        segments: all_segments,
+        #[cfg(test)]
+        built: bars_built,
+    };
     let playhead = vec![Segment::Move(progress, 0.04), Segment::Line(progress, 0.96)];
 
     let layers = overlay![
-        path(unplayed_segments, Trace::Line(2.5, Paint::Foreground(0.24))).expand(),
-        path(played_segments, Trace::Line(2.5, paint::ACCENT)).expand(),
+        memo(bars_memo, build_waveform_bars),
         path(playhead, Trace::Line(2.0, paint::ACCENT)).expand(),
     ]
     .min_size(0.0, WAVEFORM_HEIGHT)
@@ -298,8 +448,8 @@ fn toggle_icon_button(
         .into()
 }
 
-fn transport_bar(pulse: &Pulse) -> View<Message> {
-    let (play_icon, play_label) = if pulse.is_playing() {
+fn transport_bar(key: ControlsKey) -> View<Message> {
+    let (play_icon, play_label) = if key.is_playing {
         ("media-playback-pause-symbolic", tr!("action-pause"))
     } else {
         ("media-playback-start-symbolic", tr!("action-play"))
@@ -308,12 +458,12 @@ fn transport_bar(pulse: &Pulse) -> View<Message> {
         toggle_icon_button(
             "media-playlist-shuffle-symbolic",
             tr!("action-shuffle"),
-            pulse.queue.shuffle(),
+            key.shuffle,
             Message::ToggleShuffle,
         ),
         icon_button("media-skip-backward-symbolic", tr!("action-previous"))
             .flat()
-            .enabled(pulse.can_step_previous())
+            .enabled(key.can_step_previous)
             .on_press(Message::Previous),
         icon_button(play_icon, play_label)
             .suggested()
@@ -321,13 +471,13 @@ fn transport_bar(pulse: &Pulse) -> View<Message> {
             .on_press(Message::TogglePlayPause),
         icon_button("media-skip-forward-symbolic", tr!("action-next"))
             .flat()
-            .enabled(pulse.queue.can_go_next())
+            .enabled(key.can_go_next)
             .on_press(Message::Next),
-        repeat_button(pulse.queue.repeat()),
+        repeat_button(key.repeat),
         toggle_icon_button(
             "media-playback-stop-symbolic",
             tr!("action-stop-after-current"),
-            pulse.stop_after_current,
+            key.stop_after_current,
             Message::ToggleStopAfterCurrent,
         ),
     ]
@@ -359,13 +509,14 @@ fn repeat_button(mode: RepeatMode) -> View<Message> {
     toggle_icon_button(icon_name, title, active, Message::CycleRepeat)
 }
 
-fn volume_bar(pulse: &Pulse) -> View<Message> {
-    let effective = if pulse.muted { 0.0 } else { pulse.volume };
-    let (vol_icon, mute_label) = if pulse.muted || pulse.volume <= 0.001 {
+fn volume_bar(key: ControlsKey) -> View<Message> {
+    let volume = f32::from_bits(key.volume_bits);
+    let effective = if key.muted { 0.0 } else { volume };
+    let (vol_icon, mute_label) = if key.muted || volume <= 0.001 {
         ("audio-volume-muted-symbolic", tr!("action-unmute"))
-    } else if pulse.volume < 0.34 {
+    } else if volume < 0.34 {
         ("audio-volume-low-symbolic", tr!("action-mute"))
-    } else if pulse.volume < 0.67 {
+    } else if volume < 0.67 {
         ("audio-volume-medium-symbolic", tr!("action-mute"))
     } else {
         ("audio-volume-high-symbolic", tr!("action-mute"))

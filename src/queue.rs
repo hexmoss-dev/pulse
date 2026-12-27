@@ -130,6 +130,12 @@ impl Queue {
             .map(Rc::as_ref)
     }
 
+    pub fn current_rc(&self) -> Option<Rc<QueueItem>> {
+        self.current
+            .and_then(|idx| self.items.get(idx))
+            .map(Rc::clone)
+    }
+
     pub fn shuffle(&self) -> bool {
         self.shuffle
     }
