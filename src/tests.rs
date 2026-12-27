@@ -307,6 +307,50 @@ fn silent_spectrum_tick_skips_redundant_levels_handle_redraw() {
 }
 
 #[test]
+fn deck_and_docked_header_memos_skip_rebuilds_during_sub_bar_scrubbing() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-long.wav", 4);
+    let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 1 && p.current_waveform_bins().is_some())
+    });
+    driver.shortcut("F8");
+    driver.settle();
+
+    // Move scrub into a mid-bar position, settle once, then reset all memo counters.
+    driver.send(Message::Scrub(0.500_0, true));
+    driver.settle();
+    driver.with(|p| {
+        p.test_now_playing_built.set(0);
+        p.test_waveform_bars_built.set(0);
+        p.test_controls_built.set(0);
+        p.test_docked_header_built.set(0);
+    });
+
+    // Sub-bar scrub steps stay inside the same split_bars bucket (128 bars => step < 0.0078).
+    for offset in [0.500_5, 0.501_0, 0.501_5, 0.502_0] {
+        driver.send(Message::Scrub(offset, true));
+    }
+    driver.settle();
+    assert_eq!(driver.with(|p| p.test_now_playing_built.get()), 0);
+    assert_eq!(driver.with(|p| p.test_waveform_bars_built.get()), 0);
+    assert_eq!(driver.with(|p| p.test_controls_built.get()), 0);
+    assert_eq!(driver.with(|p| p.test_docked_header_built.get()), 0);
+
+    // Crossing into a different waveform bar rebuilds only waveform bars.
+    driver.send(Message::Scrub(0.75, true));
+    driver.settle();
+    assert_eq!(driver.with(|p| p.test_now_playing_built.get()), 0);
+    assert_eq!(driver.with(|p| p.test_waveform_bars_built.get()), 1);
+    assert_eq!(driver.with(|p| p.test_controls_built.get()), 0);
+    assert_eq!(driver.with(|p| p.test_docked_header_built.get()), 0);
+}
+
+#[test]
 fn scrub_and_state_persistence_restore_queue_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "saved.wav", 4);

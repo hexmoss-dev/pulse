@@ -20,13 +20,12 @@ mod ui;
 mod view;
 mod waveform;
 
-#[cfg(test)]
-use std::rc::Rc;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::ExitCode,
+    rc::Rc,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
@@ -310,8 +309,8 @@ pub struct Pulse {
     pub(crate) cover_blob_order: VecDeque<u64>,
     pub(crate) cover_blob_bytes: usize,
     pub(crate) waveforms: HashMap<PathBuf, Waveform>,
-    pub(crate) waveform_segments: HashMap<PathBuf, Vec<Segment>>,
-    placeholder_segments: Vec<Segment>,
+    pub(crate) waveform_segments: HashMap<PathBuf, Rc<[Segment]>>,
+    placeholder_segments: Rc<[Segment]>,
     pub(crate) waveform_task: Option<Task>,
     pub(crate) waveform_cancel: Arc<AtomicBool>,
     pub(crate) meta_cancel: Arc<AtomicBool>,
@@ -353,6 +352,14 @@ pub struct Pulse {
     pub(crate) test_row_places: RefCell<HashMap<u64, Placed>>,
     #[cfg(test)]
     pub(crate) test_rows_built: Rc<Cell<usize>>,
+    #[cfg(test)]
+    pub(crate) test_now_playing_built: Rc<Cell<usize>>,
+    #[cfg(test)]
+    pub(crate) test_waveform_bars_built: Rc<Cell<usize>>,
+    #[cfg(test)]
+    pub(crate) test_controls_built: Rc<Cell<usize>>,
+    #[cfg(test)]
+    pub(crate) test_docked_header_built: Rc<Cell<usize>>,
     #[cfg(test)]
     pub(crate) test_resize_count: Cell<usize>,
     #[cfg(test)]
@@ -523,6 +530,14 @@ impl Pulse {
             #[cfg(test)]
             test_rows_built: Rc::new(Cell::new(0)),
             #[cfg(test)]
+            test_now_playing_built: Rc::new(Cell::new(0)),
+            #[cfg(test)]
+            test_waveform_bars_built: Rc::new(Cell::new(0)),
+            #[cfg(test)]
+            test_controls_built: Rc::new(Cell::new(0)),
+            #[cfg(test)]
+            test_docked_header_built: Rc::new(Cell::new(0)),
+            #[cfg(test)]
             test_resize_count: Cell::new(0),
             #[cfg(test)]
             test_spectrum_publishes: Cell::new(0),
@@ -568,11 +583,11 @@ impl Pulse {
         self.waveforms.get(path).map(|wf| wf.bins.as_slice())
     }
 
-    pub(crate) fn current_waveform_segments(&self) -> &[Segment] {
+    pub(crate) fn current_waveform_segments(&self) -> Rc<[Segment]> {
         self.queue
             .current()
             .and_then(|track| self.waveform_segments.get(&track.path))
-            .map_or(&self.placeholder_segments, Vec::as_slice)
+            .map_or_else(|| Rc::clone(&self.placeholder_segments), Rc::clone)
     }
 
     pub(crate) fn current_duration(&self, track: &QueueItem) -> Duration {
