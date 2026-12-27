@@ -17,13 +17,43 @@ const SELECTED_TINT: f32 = 0.3;
 const LIST_SIDES: f32 = 12.0;
 /// Trailing space on lifted multi-row previews so durations clear the count badge.
 const BADGE_CLEARANCE: f32 = 32.0;
-/// Measured two-line track row height at default text scale plus the 1 px card
-/// separator so lazy scroll extents match materialized rows without drift.
+/// Measured two-line track row height at default text scale (excluding the
+/// 1 px separator that `Reorder::lazy_card` adds to each slot estimate) so
+/// lazy scroll extents match materialized rows without drift.
 const TRACK_ROW_CONTENT_HEIGHT: f32 = 47.0;
 const TRACK_ROW_SEPARATOR: f32 = 1.0;
 
 fn estimated_track_row_height() -> f32 {
-    row_height().max(TRACK_ROW_CONTENT_HEIGHT) + TRACK_ROW_SEPARATOR
+    row_height().max(TRACK_ROW_CONTENT_HEIGHT)
+}
+
+/// Target scroll offset that centers `index` in a playlist of `total` rows
+/// within the unobstructed scroll viewport (excluding `bottom_inset`).
+pub fn playing_track_scroll_offset(
+    index: usize,
+    total: usize,
+    bounds: Option<ScrollBounds>,
+    bottom_inset: f32,
+) -> f32 {
+    if total == 0 || index == 0 {
+        return 0.0;
+    }
+    let index = index.min(total - 1);
+    let fallback_stride = estimated_track_row_height() + TRACK_ROW_SEPARATOR;
+    let (stride, viewport) = match bounds {
+        Some(b) if b.viewport > 0.0 && b.content > bottom_inset => {
+            let card_height = (b.content - bottom_inset).max(fallback_stride);
+            (card_height / total as f32, b.viewport)
+        }
+        _ => (fallback_stride, 0.0),
+    };
+    let row_center = (index as f32 + 0.5) * stride;
+    let usable_viewport = (viewport - bottom_inset).max(stride);
+    let raw = (row_center - usable_viewport * 0.5).max(0.0);
+    match bounds {
+        Some(b) if b.max_offset.is_finite() && b.max_offset >= 0.0 => raw.min(b.max_offset),
+        _ => raw,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,6 +103,7 @@ pub enum PlaylistWindowMode {
 pub struct PlaylistWindowView {
     pub list: TrackListMemo,
     pub queue_len: usize,
+    pub current_index: Option<usize>,
     pub top_inset: f32,
     pub bottom_clearance: f32,
     pub mode: PlaylistWindowMode,
@@ -81,6 +112,8 @@ pub struct PlaylistWindowView {
     pub current_title: Option<String>,
     pub show_drop_halo: bool,
     pub scrolled: bool,
+    pub scroll_request: Option<u64>,
+    pub scroll_bounds: Option<ScrollBounds>,
 }
 
 /// Cached memo key and shared snapshots for the playlist rows so playback
@@ -111,6 +144,7 @@ struct DockedHeaderKey {
     selecting: bool,
     selected_count: usize,
     queue_len: usize,
+    has_current: bool,
 }
 
 #[derive(Clone)]
@@ -149,6 +183,7 @@ fn build_docked_header(state: &DockedHeaderMemo) -> View<Message> {
     .expand_width();
     row![
         heading,
+        jump_to_current_button(state.key.has_current),
         select_toggle_from(state.key.selecting, has_items, true),
         clear_button(has_items),
         icon_button("window-new-symbolic", tr!("action-detach-playlist"))
@@ -173,6 +208,7 @@ pub fn docked_panel(pulse: &Pulse, bottom_clearance: f32) -> View<Message> {
                 selecting: pulse.selecting,
                 selected_count: pulse.selected_ids().len(),
                 queue_len: pulse.queue.len(),
+                has_current: pulse.queue.current_index().is_some(),
             },
             #[cfg(test)]
             built: Rc::clone(&pulse.test_docked_header_built),
@@ -197,8 +233,9 @@ pub fn playlist_window_content(spec: PlaylistWindowView, cx: &Context) -> View<M
         };
         empty_playlist_label().margin(bottom_pad).into()
     } else {
+        let bottom_inset = spec.bottom_clearance + LIST_SIDES;
         let card = memo(spec.list, build_track_card);
-        let scroller = scroll(
+        let mut scroller = scroll(
             Axis::Down,
             card.margin(Insets {
                 top: 0.0,
@@ -207,9 +244,18 @@ pub fn playlist_window_content(spec: PlaylistWindowView, cx: &Context) -> View<M
                 left: LIST_SIDES,
             }),
         )
-        .scroll_insets(0.0, spec.bottom_clearance + LIST_SIDES)
-        .on_scrolled(|offset| Message::PlaylistWindowScrolled(offset > 0.5))
-        .expand();
+        .scroll_insets(0.0, bottom_inset)
+        .on_scrolled_bounds(Message::PlaylistWindowScrollBounds);
+        if let (Some(generation), Some(index)) = (spec.scroll_request, spec.current_index) {
+            let offset = playing_track_scroll_offset(
+                index,
+                spec.queue_len,
+                spec.scroll_bounds,
+                bottom_inset,
+            );
+            scroller = scroller.scroll_to(offset, generation);
+        }
+        let scroller = scroller.expand();
         #[cfg(test)]
         let scroller = scroller.on_placed(|at| Message::TestPlaced("playlist-scroller", at));
         scroller.into()
@@ -277,10 +323,14 @@ fn playlist_header_lead(spec: &PlaylistWindowView) -> View<Message> {
 }
 
 fn playlist_window_header(spec: &PlaylistWindowView) -> View<Message> {
-    let header = row![playlist_header_lead(spec), clear_button(spec.queue_len > 0)]
-        .spacing(4.0)
-        .align(Align::Fill, Align::Center)
-        .padding(Insets::xy(LIST_SIDES + 4.0, 4.0));
+    let header = row![
+        playlist_header_lead(spec),
+        jump_to_current_button(spec.current_index.is_some()),
+        clear_button(spec.queue_len > 0),
+    ]
+    .spacing(4.0)
+    .align(Align::Fill, Align::Center)
+    .padding(Insets::xy(LIST_SIDES + 4.0, 4.0));
     let header_row: View<Message> = if spec.mode == PlaylistWindowMode::Detached {
         header
             .cursor(Cursor::Grab)
@@ -337,6 +387,13 @@ fn select_toggle_from(selecting: bool, enabled: bool, flat: bool) -> Button<Mess
         .enabled(enabled)
         .on_press(Message::ToggleSelecting);
     if flat { button.flat() } else { button }
+}
+
+fn jump_to_current_button(enabled: bool) -> Button<Message> {
+    icon_button("go-jump-symbolic", tr!("action-jump-to-current"))
+        .flat()
+        .enabled(enabled)
+        .on_press(Message::ScrollToCurrentTrack)
 }
 
 fn clear_button(enabled: bool) -> Button<Message> {
@@ -412,7 +469,8 @@ fn docked_track_list(pulse: &Pulse, bottom_clearance: f32) -> View<Message> {
             })
             .into();
     }
-    let scroller = scroll(
+    let bottom_inset = bottom_clearance + LIST_SIDES;
+    let mut scroller = scroll(
         Axis::Down,
         memo(track_list_memo(pulse), build_track_card).margin(Insets {
             top: 0.0,
@@ -421,8 +479,20 @@ fn docked_track_list(pulse: &Pulse, bottom_clearance: f32) -> View<Message> {
             left: LIST_SIDES,
         }),
     )
-    .scroll_insets(0.0, bottom_clearance + LIST_SIDES)
-    .expand();
+    .scroll_insets(0.0, bottom_inset)
+    .on_scrolled_bounds(Message::DockedPlaylistScrollBounds);
+    if let (Some(generation), Some(index)) =
+        (pulse.docked_scroll_request, pulse.queue.current_index())
+    {
+        let offset = playing_track_scroll_offset(
+            index,
+            pulse.queue.len(),
+            pulse.docked_scroll_bounds,
+            bottom_inset,
+        );
+        scroller = scroller.scroll_to(offset, generation);
+    }
+    let scroller = scroller.expand();
     #[cfg(test)]
     let scroller = scroller.on_placed(|at| Message::TestPlaced("docked-scroller", at));
     scroller.into()

@@ -119,7 +119,6 @@ impl Queue {
         self.items.is_empty()
     }
 
-    #[cfg(test)]
     pub fn current_index(&self) -> Option<usize> {
         self.current
     }

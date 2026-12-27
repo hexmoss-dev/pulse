@@ -107,9 +107,12 @@ impl Pulse {
             visible: self.playlist_visible,
             show_drop_halo: self.drop_state == crate::DropState::HoveringPlaylist,
             queue_len: self.queue.len(),
+            current_index: self.queue.current_index(),
             list: ui::track_list_memo(self),
             current_title: self.queue.current().map(|track| track.title.clone()),
             playlist_scrolled: self.playlist_window_scrolled,
+            scroll_request: self.detached_scroll_request,
+            scroll_bounds: self.detached_scroll_bounds,
         };
         ExtraWindow::new(PLAYLIST_WINDOW, window_title.clone(), move |win_cx| {
             build_playlist_window_body(state, win_cx)
@@ -146,9 +149,12 @@ struct PlaylistWindowState {
     visible: bool,
     show_drop_halo: bool,
     queue_len: usize,
+    current_index: Option<usize>,
     list: ui::TrackListMemo,
     current_title: Option<String>,
     playlist_scrolled: bool,
+    scroll_request: Option<u64>,
+    scroll_bounds: Option<ScrollBounds>,
 }
 
 fn build_playlist_window_body(state: PlaylistWindowState, win_cx: &Context) -> Body<Message> {
@@ -168,6 +174,7 @@ fn build_playlist_window_body(state: PlaylistWindowState, win_cx: &Context) -> B
         ui::PlaylistWindowView {
             list: state.list,
             queue_len: state.queue_len,
+            current_index: state.current_index,
             top_inset,
             bottom_clearance,
             mode,
@@ -176,6 +183,8 @@ fn build_playlist_window_body(state: PlaylistWindowState, win_cx: &Context) -> B
             current_title: state.current_title,
             show_drop_halo: state.show_drop_halo,
             scrolled: state.playlist_scrolled,
+            scroll_request: state.scroll_request,
+            scroll_bounds: state.scroll_bounds,
         },
         win_cx,
     );

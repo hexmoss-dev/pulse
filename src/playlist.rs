@@ -227,6 +227,10 @@ impl Pulse {
         self.cancel_meta_reads();
         self.queue.clear();
         self.playlist_window_scrolled = false;
+        self.docked_scroll_request = None;
+        self.detached_scroll_request = None;
+        self.docked_scroll_bounds = None;
+        self.detached_scroll_bounds = None;
         self.retain_cached_for_queue();
         self.stop_playback();
         self.show_undo_toast(UndoToastKind::Cleared);
@@ -455,6 +459,25 @@ impl Pulse {
         }
         self.load_current(Duration::ZERO, true);
         true
+    }
+
+    /// Requests a smooth scroll to the active track in whichever playlist view
+    /// is currently open.
+    pub(crate) fn scroll_to_current_track(&mut self) -> bool {
+        if self.queue.current_index().is_none() {
+            return false;
+        }
+        if self.playlist_window_open() {
+            self.scroll_request_seq = self.scroll_request_seq.wrapping_add(1);
+            self.detached_scroll_request = Some(self.scroll_request_seq);
+            return true;
+        }
+        if self.playlist_docked() {
+            self.scroll_request_seq = self.scroll_request_seq.wrapping_add(1);
+            self.docked_scroll_request = Some(self.scroll_request_seq);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn clear_selection_state(&mut self) {

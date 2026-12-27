@@ -102,6 +102,10 @@ impl Pulse {
                 self.pending_confirm = None;
             }
         }
+        if !self.playlist_docked() {
+            self.docked_scroll_request = None;
+            self.docked_scroll_bounds = None;
+        }
         if !self.playlist_window_open() {
             if self.drop_state == DropState::HoveringPlaylist {
                 self.drop_state = DropState::Idle;
@@ -109,6 +113,8 @@ impl Pulse {
             self.confirm_in_playlist_window = false;
             self.playlist_suspended = false;
             self.playlist_window_scrolled = false;
+            self.detached_scroll_request = None;
+            self.detached_scroll_bounds = None;
         }
         if self.main_window_shown()
             && self.playlist_docked() != was_docked
@@ -446,8 +452,13 @@ impl Pulse {
             Message::PlaylistWindowChanged(geometry) => {
                 self.apply_playlist_window_changed(&geometry)
             }
-            Message::PlaylistWindowScrolled(scrolled) => {
-                let next = scrolled && !self.queue.is_empty();
+            Message::DockedPlaylistScrollBounds(bounds) => {
+                self.docked_scroll_bounds = Some(bounds);
+                false
+            }
+            Message::PlaylistWindowScrollBounds(bounds) => {
+                self.detached_scroll_bounds = Some(bounds);
+                let next = bounds.offset > 0.5 && !self.queue.is_empty();
                 if self.playlist_window_scrolled == next {
                     return false;
                 }
