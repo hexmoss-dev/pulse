@@ -281,12 +281,12 @@ impl Pulse {
                 self.schedule_spectrum_tick(SPECTRUM_TICK);
             } else {
                 self.spectrum_timer = None;
-                self.spectrum_handle.clear();
+                self.clear_spectrum_bars();
             }
             return;
         }
         self.spectrum.reset();
-        self.spectrum_handle.clear();
+        self.clear_spectrum_bars();
         if self.needs_position_tick() {
             self.schedule_spectrum_tick(STANDALONE_POSITION_TICK);
         } else {
@@ -297,7 +297,7 @@ impl Pulse {
     pub(crate) fn park_spectrum_immediately(&mut self) {
         self.spectrum_timer = None;
         self.spectrum.reset();
-        self.spectrum_handle.clear();
+        self.clear_spectrum_bars();
     }
 
     fn schedule_spectrum_tick(&mut self, delay: Duration) {
@@ -321,28 +321,52 @@ impl Pulse {
         false
     }
 
+    fn publish_spectrum_bars(&mut self, bars: &[f32; crate::spectrum::SPECTRUM_BARS]) {
+        if bars
+            .iter()
+            .zip(self.last_published_bars.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+        {
+            return;
+        }
+        self.last_published_bars = *bars;
+        self.spectrum_handle.set(bars);
+        #[cfg(test)]
+        self.test_spectrum_publishes
+            .set(self.test_spectrum_publishes.get() + 1);
+    }
+
+    fn clear_spectrum_bars(&mut self) {
+        if self.last_published_bars.iter().all(|&v| v.to_bits() == 0) {
+            return;
+        }
+        self.last_published_bars = [0.0; crate::spectrum::SPECTRUM_BARS];
+        self.spectrum_handle.clear();
+    }
+
     pub(crate) fn step_spectrum(&mut self) -> bool {
         if self.needs_spectrum() {
             if self.is_playing() {
                 self.engine.copy_recent_pcm(&mut self.pcm_scratch);
                 let rate = self.engine.sample_rate();
-                let bars = self.spectrum.analyze(&self.pcm_scratch, rate);
-                self.spectrum_handle.set(bars);
+                let bars = *self.spectrum.analyze(&self.pcm_scratch, rate);
+                self.publish_spectrum_bars(&bars);
                 self.schedule_spectrum_tick(SPECTRUM_TICK);
                 return self.sync_playback_position();
             }
             let still_decaying = self.spectrum.decay();
             if still_decaying {
-                self.spectrum_handle.set(self.spectrum.bars());
+                let bars = *self.spectrum.bars();
+                self.publish_spectrum_bars(&bars);
                 self.schedule_spectrum_tick(SPECTRUM_TICK);
             } else {
                 self.spectrum_timer = None;
-                self.spectrum_handle.clear();
+                self.clear_spectrum_bars();
             }
             return false;
         }
         self.spectrum.reset();
-        self.spectrum_handle.clear();
+        self.clear_spectrum_bars();
         if self.needs_position_tick() {
             self.schedule_spectrum_tick(STANDALONE_POSITION_TICK);
             return self.sync_playback_position();

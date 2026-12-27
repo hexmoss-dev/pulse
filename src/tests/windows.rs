@@ -450,6 +450,7 @@ fn maximized_and_tiled_windows_omit_max_height_and_preserve_expanded_height() {
     driver.send(Message::WindowChanged(
         WindowGeometry::new(360.0, 620.0).state(WindowState::default()),
     ));
+    driver.settle();
     assert!(!driver.with(|p| p.window_constrained));
     let (width, height) = driver.window_size().expect("main window open");
     assert!(
