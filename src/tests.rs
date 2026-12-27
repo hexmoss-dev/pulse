@@ -47,7 +47,9 @@ fn docked_playlist(dir: &Path, count: usize) -> (AppDriver<Pulse>, Vec<u64>) {
         paths: tracks,
         replace: true,
     });
-    driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == count));
+    driver.run_until("tracks queued and waveform ready", |d| {
+        d.with(|p| p.queue.len() == count && p.current_waveform_bins().is_some())
+    });
     driver.shortcut("F8");
     driver.settle();
     let ids = queued_ids(&driver);
@@ -276,6 +278,27 @@ fn spectrum_tick_updates_levels_in_place_without_rebuilding_body() {
         Message::SpectrumTick
     ));
     assert!(app.spectrum_handle.values().iter().any(|&v| v > 0.2));
+}
+
+#[test]
+fn silent_spectrum_tick_skips_redundant_levels_handle_redraw() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, _ids) = docked_playlist(dir.path(), 1);
+    driver.with(|p| p.test_spectrum_publishes.set(0));
+    driver.send(Message::SpectrumTick);
+    driver.send(Message::SpectrumTick);
+    assert_eq!(
+        driver.with(|p| p.test_spectrum_publishes.get()),
+        0,
+        "bit-equal silent spectrum bars must not republish LevelsHandle"
+    );
+
+    let tone: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| (i as f32 * 880.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.7)
+        .collect();
+    driver.with(|p| p.engine.push_test_pcm(&tone, 48_000));
+    driver.send(Message::SpectrumTick);
+    assert_eq!(driver.with(|p| p.test_spectrum_publishes.get()), 1);
 }
 
 #[test]

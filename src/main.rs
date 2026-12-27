@@ -292,6 +292,7 @@ pub struct Pulse {
     pub(crate) stop_after_current: bool,
     pub(crate) spectrum_handle: LevelsHandle,
     pub(crate) spectrum: SpectrumAnalyzer,
+    pub(crate) last_published_bars: [f32; SPECTRUM_BARS],
     pub(crate) spectrum_timer: Option<Timer>,
     pub(crate) pcm_scratch: Vec<f32>,
     pub(crate) covers: HashMap<PathBuf, CoverArt>,
@@ -342,6 +343,8 @@ pub struct Pulse {
     pub(crate) test_rows_built: Rc<Cell<usize>>,
     #[cfg(test)]
     pub(crate) test_resize_count: Cell<usize>,
+    #[cfg(test)]
+    pub(crate) test_spectrum_publishes: Cell<usize>,
 }
 
 impl Pulse {
@@ -456,6 +459,7 @@ impl Pulse {
             stop_after_current: false,
             spectrum_handle: LevelsHandle::new(SPECTRUM_BARS),
             spectrum: SpectrumAnalyzer::new(),
+            last_published_bars: [0.0; SPECTRUM_BARS],
             spectrum_timer: None,
             pcm_scratch: Vec::with_capacity(2048),
             covers: HashMap::new(),
@@ -506,6 +510,8 @@ impl Pulse {
             test_rows_built: Rc::new(Cell::new(0)),
             #[cfg(test)]
             test_resize_count: Cell::new(0),
+            #[cfg(test)]
+            test_spectrum_publishes: Cell::new(0),
         };
         pulse.restore_persisted(initial_state);
         pulse.sync_tray();
