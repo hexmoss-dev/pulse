@@ -412,18 +412,16 @@ fn dispatch_command(
             );
         }
         EngineCommand::Play => {
-            if state.output.as_ref().is_none()
-                && let Some(audio) = &state.audio
+            if !state.output.as_ref().is_some_and(AudioOutput::is_alive)
+                && state.audio.is_some()
+                && let Err(error) = reopen_output(state, shared, false)
             {
-                let (rate, channels) = (audio.sample_rate(), audio.channels());
-                if let Err(error) = state.ensure_output(rate, channels, false) {
-                    set_worker_playing(state, shared, false);
-                    on_event(EngineEvent::Error {
-                        generation: state.generation,
-                        message: error.to_string(),
-                    });
-                    return true;
-                }
+                set_worker_playing(state, shared, false);
+                on_event(EngineEvent::Error {
+                    generation: state.generation,
+                    message: error.to_string(),
+                });
+                return true;
             }
             set_worker_playing(state, shared, true);
         }
@@ -539,14 +537,32 @@ fn publish_loaded_track(
     (duration, output_err)
 }
 
+fn reopen_output(
+    state: &mut WorkerState,
+    shared: &EngineShared,
+    paused: bool,
+) -> Result<(), AudioError> {
+    let Some(audio) = &state.audio else {
+        return Ok(());
+    };
+    let (rate, channels) = (audio.sample_rate(), audio.channels());
+    state.ensure_output(rate, channels, paused)?;
+    let resumed = Duration::from_millis(shared.position_ms.load(Ordering::Acquire));
+    if let Some(output) = state.output.as_ref() {
+        output.reset(resumed);
+        output.set_paused(paused);
+    }
+    Ok(())
+}
+
 fn seek_track(state: &mut WorkerState, shared: &EngineShared, position: Duration) {
     let Some(audio) = &mut state.audio else {
         return;
     };
-    state.pending_pcm.clear();
-    state.eof = false;
     match audio.seek(position) {
         Ok(landed) => {
+            state.pending_pcm.clear();
+            state.eof = false;
             if let Some(output) = state.output.as_ref() {
                 output.reset(landed);
             }
@@ -557,6 +573,13 @@ fn seek_track(state: &mut WorkerState, shared: &EngineShared, position: Duration
         }
         Err(error) => {
             tracing::debug!("seek failed: {error}");
+            if let Some(output) = state.output.as_ref() {
+                let pos = output.position();
+                shared.position_ms.store(
+                    u64::try_from(pos.as_millis()).unwrap_or(u64::MAX),
+                    Ordering::Release,
+                );
+            }
         }
     }
 }
@@ -564,23 +587,17 @@ fn seek_track(state: &mut WorkerState, shared: &EngineShared, position: Duration
 fn pump_audio(state: &mut WorkerState, shared: &EngineShared, on_event: &impl Fn(EngineEvent)) {
     let alive = state.output.as_ref().is_some_and(AudioOutput::is_alive);
     if !alive {
-        let Some(audio) = &state.audio else {
+        if state.audio.is_none() {
             set_worker_playing(state, shared, false);
             return;
-        };
-        let (rate, channels) = (audio.sample_rate(), audio.channels());
-        if let Err(error) = state.ensure_output(rate, channels, !state.playing) {
+        }
+        if let Err(error) = reopen_output(state, shared, !state.playing) {
             set_worker_playing(state, shared, false);
             on_event(EngineEvent::Error {
                 generation: state.generation,
                 message: error.to_string(),
             });
             return;
-        }
-        let resumed = Duration::from_millis(shared.position_ms.load(Ordering::Acquire));
-        if let Some(output) = state.output.as_ref() {
-            output.reset(resumed);
-            output.set_paused(!state.playing);
         }
     }
     let Some(output) = state.output.as_ref() else {
@@ -669,9 +686,6 @@ fn refill_pending_pcm(
 }
 
 fn push_chunk_to_output(state: &mut WorkerState, shared: &EngineShared) -> bool {
-    let Some(output) = state.output.as_ref() else {
-        return false;
-    };
     if state.pending_pcm.is_empty() {
         return false;
     }
@@ -681,8 +695,14 @@ fn push_chunk_to_output(state: &mut WorkerState, shared: &EngineShared) -> bool 
     let take = (chunk_frames * channels).min(state.pending_pcm.len());
     let aligned = take - (take % channels);
     if aligned == 0 {
+        if state.eof {
+            state.pending_pcm.clear();
+        }
         return false;
     }
+    let Some(output) = state.output.as_ref() else {
+        return false;
+    };
     state.out_buf.clear();
     state.out_buf.extend(state.pending_pcm.drain(..aligned));
     output.push(&state.out_buf);
