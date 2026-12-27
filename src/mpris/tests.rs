@@ -81,6 +81,89 @@ fn root_interface_advertises_and_emits_raise() {
     assert!(matches!(received[0], MprisCommand::Raise));
 }
 
+#[test]
+fn player_iface_enforces_can_seek_and_open_uri_bounds() {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&commands);
+    let shared = Arc::new(SharedMpris {
+        state: Mutex::new(MprisState::default()),
+        position_us: AtomicU64::new(0),
+        on_command: Box::new(move |cmd| {
+            captured
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cmd);
+        }),
+        seeked_us: Mutex::new(None),
+    });
+    let player = PlayerIface {
+        shared: Arc::clone(&shared),
+    };
+
+    // Stopped with no track: SetPosition(NoTrack) and Seek must emit nothing.
+    let no_track = ObjectPath::try_from("/org/mpris/MediaPlayer2/TrackList/NoTrack").unwrap();
+    player.set_position(no_track, 1_000_000);
+    player.seek(1_000_000);
+    assert!(
+        commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "stopped player must ignore SetPosition and Seek"
+    );
+
+    // Playing with a 10s track: past-duration SetPosition is ignored; in-range emits.
+    {
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.track_id = 7;
+        st.duration = Duration::from_secs(10);
+    }
+    let track_path = shared.snapshot().object_path();
+    player.set_position(track_path.as_ref(), 20_000_000);
+    assert!(
+        commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "SetPosition past duration must be ignored"
+    );
+    player.set_position(track_path.as_ref(), 5_000_000);
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        1
+    );
+
+    // OpenUri rejects non-file schemes, NUL bytes, and oversized URIs.
+    let huge = format!("file:///{}", "a".repeat(5000));
+    for rejected in [
+        "http://example.com/song.mp3",
+        "/tmp/bare.mp3",
+        "file:///tmp/bad\0.mp3",
+        huge.as_str(),
+    ] {
+        player.open_uri(rejected);
+    }
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        1,
+        "invalid OpenUri payloads must be ignored"
+    );
+    player.open_uri("file:///music/valid.flac");
+    assert_eq!(
+        commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len(),
+        2
+    );
+}
+
 fn send_open_uri_on_loop(
     looping: &mut meridian_loop::Loop,
     client_bus: Connection,
