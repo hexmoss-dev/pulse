@@ -18,9 +18,7 @@ use std::{
 use meridian_toolkit::subscription::Stream;
 use zbus::{
     Connection, MatchRule, MessageStream,
-    fdo::DBusProxy,
     message::{Message, Type as MessageType},
-    names::BusName,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
@@ -29,6 +27,7 @@ use crate::tr;
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
+const HOST_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
@@ -159,10 +158,15 @@ impl GlobalShortcutsService {
         let on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync> = Arc::new(on_event);
         meridian_loop::spawn_off_thread(move || {
             zbus::block_on(async move {
-                let Ok(bus) = Connection::session().await else {
-                    tracing::debug!("session D-Bus unavailable; GlobalShortcuts disabled");
-                    on_event(GlobalShortcutsEvent::Unavailable);
-                    return;
+                let bus = match Connection::session().await {
+                    Ok(bus) => bus,
+                    Err(error) => {
+                        tracing::debug!(
+                            "session D-Bus unavailable; GlobalShortcuts disabled: {error}"
+                        );
+                        on_event(GlobalShortcutsEvent::Unavailable);
+                        return;
+                    }
                 };
                 run_portal_loop(bus, PORTAL_DEST.to_owned(), rx, bg_stop, on_event).await;
             });
@@ -211,44 +215,52 @@ impl Drop for GlobalShortcutsService {
     }
 }
 
-async fn run_portal_loop(
-    bus: Connection,
-    dest: String,
-    rx: async_channel::Receiver<Command>,
-    stop: Arc<AtomicBool>,
-    on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
-) {
-    let Ok(mut owner_changes) = subscribe_owner_changes(&bus, &dest).await else {
-        on_event(GlobalShortcutsEvent::Unavailable);
-        return;
+struct PortalSession {
+    owner: String,
+    version: u32,
+    handle: OwnedObjectPath,
+    owner_changes: MessageStream,
+    signal_stream: MessageStream,
+}
+
+async fn connect_portal_session(
+    bus: &Connection,
+    dest: &str,
+    rx: &async_channel::Receiver<Command>,
+    stop: &AtomicBool,
+    on_event: &Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
+) -> Option<PortalSession> {
+    let mut owner_changes = match subscribe_owner_changes(bus, dest).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!("GlobalShortcuts NameOwnerChanged subscription failed: {error}");
+            on_event(GlobalShortcutsEvent::Unavailable);
+            return None;
+        }
     };
-    let Some((portal_owner, version)) = probe_portal(&bus, &dest).await else {
+    if !is_sandboxed() {
+        register_host_app(bus, dest).await;
+    }
+    let Some((owner, version)) = probe_portal(bus, dest).await else {
         on_event(GlobalShortcutsEvent::Unavailable);
-        return;
+        return None;
     };
-    let Some(session_handle) =
-        create_session(&bus, &dest, &portal_owner, &mut owner_changes, &rx).await
-    else {
+    let Some(handle) = create_session(bus, dest, &owner, &mut owner_changes, rx).await else {
         if !stop.load(Ordering::Acquire) {
             on_event(GlobalShortcutsEvent::Unavailable);
         }
-        return;
+        return None;
     };
-    let Ok(mut signal_stream) = subscribe_portal_signals(&bus, &portal_owner).await else {
-        close_session(&bus, &dest, &session_handle).await;
-        on_event(GlobalShortcutsEvent::Unavailable);
-        return;
+    let signal_stream = match subscribe_portal_signals(bus, &owner).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!("GlobalShortcuts signal subscription failed: {error}");
+            close_session(bus, dest, &handle).await;
+            on_event(GlobalShortcutsEvent::Unavailable);
+            return None;
+        }
     };
-    match bind_shortcuts(
-        &bus,
-        &dest,
-        &portal_owner,
-        &session_handle,
-        &mut owner_changes,
-        &rx,
-    )
-    .await
-    {
+    match bind_shortcuts(bus, dest, &owner, &handle, &mut owner_changes, rx).await {
         Some(BindOutcome::Bound(shortcuts)) => {
             on_event(GlobalShortcutsEvent::Ready {
                 portal_version: version,
@@ -261,25 +273,48 @@ async fn run_portal_loop(
             });
         }
         Some(BindOutcome::Failed) | None => {
-            close_session(&bus, &dest, &session_handle).await;
+            close_session(bus, dest, &handle).await;
             if !stop.load(Ordering::Acquire) {
                 on_event(GlobalShortcutsEvent::Unavailable);
             }
-            return;
+            return None;
         }
     }
+    Some(PortalSession {
+        owner,
+        version,
+        handle,
+        owner_changes,
+        signal_stream,
+    })
+}
+
+async fn run_portal_loop(
+    bus: Connection,
+    dest: String,
+    rx: async_channel::Receiver<Command>,
+    stop: Arc<AtomicBool>,
+    on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
+) {
+    let Some(mut session) = connect_portal_session(&bus, &dest, &rx, &stop, &on_event).await else {
+        return;
+    };
 
     while !stop.load(Ordering::Acquire) {
         let bus_event = select_either(
-            next_message(&mut signal_stream),
-            next_message(&mut owner_changes),
+            next_message(&mut session.signal_stream),
+            next_message(&mut session.owner_changes),
         );
         match select_either(bus_event, rx.recv()).await {
             Either::Left(Either::Left(Some(Ok(msg)))) => {
-                handle_portal_signal(&msg, &session_handle, &on_event);
+                handle_portal_signal(&msg, &session.handle, &on_event);
             }
             Either::Left(Either::Right(Some(Ok(msg)))) => {
-                if owner_lost_in_message(&msg, &dest, &portal_owner) {
+                if owner_lost_in_message(&msg, &dest, &session.owner) {
+                    tracing::debug!(
+                        "GlobalShortcuts portal owner {} lost for {dest}",
+                        session.owner
+                    );
                     if !stop.load(Ordering::Acquire) {
                         on_event(GlobalShortcutsEvent::Unavailable);
                     }
@@ -290,6 +325,7 @@ async fn run_portal_loop(
                 tracing::debug!("GlobalShortcuts signal stream error: {error}");
             }
             Either::Left(Either::Right(None)) => {
+                tracing::debug!("GlobalShortcuts NameOwnerChanged stream ended for {dest}");
                 if !stop.load(Ordering::Acquire) {
                     on_event(GlobalShortcutsEvent::Unavailable);
                 }
@@ -299,32 +335,50 @@ async fn run_portal_loop(
                 break;
             }
             Either::Right(Ok(Command::Configure { parent_window })) => {
-                if version >= CONFIGURE_MIN_VERSION {
+                if session.version >= CONFIGURE_MIN_VERSION {
                     if let Err(error) =
-                        configure_shortcuts(&bus, &dest, &session_handle, &parent_window).await
+                        configure_shortcuts(&bus, &dest, &session.handle, &parent_window).await
                     {
                         on_event(GlobalShortcutsEvent::ConfigureFailed(error.to_string()));
                     }
                 } else {
                     tracing::debug!(
-                        "ConfigureShortcuts skipped: portal version {version} < {CONFIGURE_MIN_VERSION}"
+                        "ConfigureShortcuts skipped: portal version {} < {CONFIGURE_MIN_VERSION}",
+                        session.version
                     );
                 }
             }
         }
     }
 
-    close_session(&bus, &dest, &session_handle).await;
+    close_session(&bus, &dest, &session.handle).await;
+}
+
+fn is_sandboxed() -> bool {
+    std::path::Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP").is_some()
+}
+
+async fn register_host_app(bus: &Connection, dest: &str) {
+    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    if let Err(error) = bus
+        .call_method(
+            Some(dest),
+            PORTAL_PATH,
+            Some(HOST_REGISTRY_IFACE),
+            "Register",
+            &(crate::ID, &options),
+        )
+        .await
+    {
+        tracing::debug!(
+            app_id = crate::ID,
+            "host portal Registry.Register skipped for {dest}: {error}"
+        );
+    }
 }
 
 async fn probe_portal(bus: &Connection, dest: &str) -> Option<(String, u32)> {
-    let bus_name = BusName::try_from(dest).ok()?;
-    let owner = DBusProxy::new(bus)
-        .await
-        .ok()?
-        .get_name_owner(bus_name)
-        .await
-        .ok()?;
+    // Calling Properties.Get directly lets D-Bus activate an unstarted portal service.
     let reply = bus
         .call_method(
             Some(dest),
@@ -334,10 +388,21 @@ async fn probe_portal(bus: &Connection, dest: &str) -> Option<(String, u32)> {
             &(PORTAL_IFACE, "version"),
         )
         .await
+        .inspect_err(|error| tracing::debug!("GlobalShortcuts probe failed for {dest}: {error}"))
         .ok()?;
-    let raw: OwnedValue = reply.body().deserialize().ok()?;
-    let version = u32::try_from(raw).ok()?;
-    Some((owner.to_string(), version))
+    let Some(owner) = reply.header().sender().map(ToString::to_string) else {
+        tracing::warn!("GlobalShortcuts probe reply for {dest} lacked a bus sender");
+        return None;
+    };
+    let raw: OwnedValue = reply
+        .body()
+        .deserialize()
+        .inspect_err(|error| tracing::warn!("GlobalShortcuts version reply malformed: {error}"))
+        .ok()?;
+    let version = u32::try_from(raw)
+        .inspect_err(|error| tracing::warn!("GlobalShortcuts version is not u32: {error}"))
+        .ok()?;
+    Some((owner, version))
 }
 
 async fn create_session(
@@ -349,7 +414,10 @@ async fn create_session(
 ) -> Option<OwnedObjectPath> {
     let handle_token = next_token("pulse_req");
     let session_token = next_token("pulse_sess");
-    let mut responses = subscribe_request_response(bus, portal_owner).await.ok()?;
+    let mut responses = subscribe_request_response(bus, portal_owner)
+        .await
+        .inspect_err(|error| tracing::warn!("CreateSession response subscription failed: {error}"))
+        .ok()?;
 
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("handle_token", Value::from(handle_token.as_str()));
@@ -364,8 +432,15 @@ async fn create_session(
             &(&options,),
         )
         .await
+        .inspect_err(|error| tracing::warn!("GlobalShortcuts.CreateSession failed: {error}"))
         .ok()?;
-    let actual_path: OwnedObjectPath = reply.body().deserialize().ok()?;
+    let actual_path: OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .inspect_err(|error| {
+            tracing::warn!("GlobalShortcuts.CreateSession reply malformed: {error}");
+        })
+        .ok()?;
 
     let (code, results) = wait_request_response(
         &mut responses,
@@ -377,10 +452,14 @@ async fn create_session(
     )
     .await?;
     if code != 0 {
-        tracing::debug!("GlobalShortcuts.CreateSession returned response code {code}");
+        tracing::warn!("GlobalShortcuts.CreateSession returned response code {code}");
         return None;
     }
-    extract_session_handle(&results)
+    let handle = extract_session_handle(&results);
+    if handle.is_none() {
+        tracing::warn!("GlobalShortcuts.CreateSession response lacked a valid session_handle");
+    }
+    handle
 }
 
 enum BindOutcome {
@@ -398,7 +477,10 @@ async fn bind_shortcuts(
     rx: &async_channel::Receiver<Command>,
 ) -> Option<BindOutcome> {
     let handle_token = next_token("pulse_bind");
-    let mut responses = subscribe_request_response(bus, portal_owner).await.ok()?;
+    let mut responses = subscribe_request_response(bus, portal_owner)
+        .await
+        .inspect_err(|error| tracing::warn!("BindShortcuts response subscription failed: {error}"))
+        .ok()?;
 
     let descriptions: Vec<(ShortcutAction, String)> = ShortcutAction::ALL
         .into_iter()
@@ -425,8 +507,15 @@ async fn bind_shortcuts(
             &(session_handle.as_ref(), &asked, "", &options),
         )
         .await
+        .inspect_err(|error| tracing::warn!("GlobalShortcuts.BindShortcuts failed: {error}"))
         .ok()?;
-    let actual_path: OwnedObjectPath = reply.body().deserialize().ok()?;
+    let actual_path: OwnedObjectPath = reply
+        .body()
+        .deserialize()
+        .inspect_err(|error| {
+            tracing::warn!("GlobalShortcuts.BindShortcuts reply malformed: {error}");
+        })
+        .ok()?;
 
     let (code, results) = wait_request_response(
         &mut responses,
@@ -441,7 +530,7 @@ async fn bind_shortcuts(
         0 => BindOutcome::Bound(extract_shortcuts_from_results(&results)),
         1 => BindOutcome::Declined,
         other => {
-            tracing::debug!("GlobalShortcuts.BindShortcuts returned response code {other}");
+            tracing::warn!("GlobalShortcuts.BindShortcuts returned response code {other}");
             BindOutcome::Failed
         }
     })
@@ -471,7 +560,7 @@ async fn configure_shortcuts(
 }
 
 async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjectPath) {
-    let _ = bus
+    if let Err(error) = bus
         .call_method(
             Some(dest),
             session_handle.as_str(),
@@ -479,7 +568,10 @@ async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjec
             "Close",
             &(),
         )
-        .await;
+        .await
+    {
+        tracing::debug!("GlobalShortcuts session Close failed: {error}");
+    }
 }
 
 async fn subscribe_owner_changes(bus: &Connection, dest: &str) -> zbus::Result<MessageStream> {
