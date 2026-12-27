@@ -604,3 +604,17 @@ fn large_selection_and_idle_reorder_preserve_order_and_skip_noop_rebuilds() {
         Message::QueueReorder(meridian_toolkit::ReorderEvent::Dragged(moved)),
     ));
 }
+
+#[test]
+fn configure_shortcuts_failure_shows_error_toast() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::GlobalShortcuts(
+        GlobalShortcutsEvent::ConfigureFailed("denied".to_owned()),
+    ));
+    assert!(
+        driver.shows("Cannot configure global shortcuts: denied"),
+        "expected toast with configure error, got {:?}",
+        driver.texts()
+    );
+}

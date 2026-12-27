@@ -100,6 +100,7 @@ shortcut-remove-selected = Remove Selected Tracks
 toast-no-audio-found = No supported audio files found
 toast-cannot-open = Cannot play “{ $name }”: { $error }
 toast-cannot-choose = Cannot open file chooser: { $error }
+toast-cannot-configure-shortcuts = Cannot configure global shortcuts: { $error }
 toast-playlist-cleared = Playlist cleared
 toast-playlist-replaced = Playlist replaced
 

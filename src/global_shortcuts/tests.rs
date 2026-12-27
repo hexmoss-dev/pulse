@@ -79,6 +79,7 @@ struct MockPortal {
     bind_response_code: u32,
     hold_create_response: bool,
     custom_request_path: Option<String>,
+    configure_fails: bool,
     bus: Connection,
     recorded: Arc<Mutex<RecordedCalls>>,
 }
@@ -232,13 +233,17 @@ impl MockPortal {
         session_handle: ObjectPath<'_>,
         parent_window: String,
         options: HashMap<String, OwnedValue>,
-    ) {
+    ) -> zbus::fdo::Result<()> {
         let _ = options;
         self.recorded
             .lock()
             .unwrap()
             .configure_calls
             .push((session_handle.to_string(), parent_window));
+        if self.configure_fails {
+            return Err(zbus::fdo::Error::Failed("denied".to_owned()));
+        }
+        Ok(())
     }
 
     #[zbus(signal)]
@@ -315,6 +320,7 @@ fn start_custom_mock_portal(
                     bind_response_code: 0,
                     hold_create_response,
                     custom_request_path,
+                    configure_fails: false,
                     bus: server_bus.clone(),
                     recorded: Arc::clone(recorded),
                 },
@@ -645,4 +651,62 @@ fn owner_lost_ignores_stale_prior_owner_transitions() {
     assert!(owner_lost_in_message(&active_release, MOCK_DEST, ":1.20"));
     assert!(owner_lost_in_message(&active_replaced, MOCK_DEST, ":1.20"));
     assert!(!owner_lost_in_message(&other_name, MOCK_DEST, ":1.20"));
+}
+
+#[test]
+fn configure_shortcuts_failure_emits_configure_failed_event() {
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let (_server_bus, client_bus) = zbus::block_on(async {
+        let server_bus = daemon.connect().await;
+        server_bus
+            .object_server()
+            .at(
+                PORTAL_PATH,
+                MockPortal {
+                    version: 2,
+                    bind_response_code: 0,
+                    hold_create_response: false,
+                    custom_request_path: None,
+                    configure_fails: true,
+                    bus: server_bus.clone(),
+                    recorded: Arc::clone(&recorded),
+                },
+            )
+            .await
+            .expect("registers mock portal");
+        server_bus
+            .request_name(MOCK_DEST)
+            .await
+            .expect("claims mock portal name");
+        let client_bus = daemon.connect().await;
+        (server_bus, client_bus)
+    });
+
+    let service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    assert!(matches!(
+        rx.recv_timeout(WAIT).expect("receives Ready"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+
+    service.configure("wayland:test".to_owned());
+    let event = rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("ConfigureFailed event emitted");
+    assert!(
+        matches!(event, GlobalShortcutsEvent::ConfigureFailed(ref msg) if msg.contains("denied")),
+        "expected ConfigureFailed with error text, got {event:?}"
+    );
+    drop(service);
 }

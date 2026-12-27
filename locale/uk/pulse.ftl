@@ -102,6 +102,7 @@ shortcut-remove-selected = Прибрати вибрані треки
 toast-no-audio-found = Підтримуваних аудіофайлів не знайдено
 toast-cannot-open = Не вдалося відтворити «{ $name }»: { $error }
 toast-cannot-choose = Не вдалося відкрити вибір файлів: { $error }
+toast-cannot-configure-shortcuts = Не вдалося налаштувати глобальні скорочення: { $error }
 toast-playlist-cleared = Список відтворення очищено
 toast-playlist-replaced = Список відтворення замінено
 
