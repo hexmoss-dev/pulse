@@ -695,8 +695,38 @@ fn assert_steady_deck(
     assert_eq!(driver.window_size(), Some(window_before));
 }
 
+fn assert_toggle_stop_after(
+    driver: &mut meridian_toolkit::testing::AppDriver<Pulse>,
+    expected_armed: bool,
+    deck_before: f32,
+    window_before: (f32, f32),
+    resizes_before: usize,
+) {
+    let texts_before = driver.texts();
+    driver.with(|p| {
+        p.test_now_playing_built.set(0);
+        p.test_controls_built.set(0);
+    });
+    driver.press("Stop After Current Track");
+    let expected_check = if expected_armed {
+        CheckState::Checked
+    } else {
+        CheckState::Unchecked
+    };
+    assert_eq!(driver.with(|p| p.stop_after_current), expected_armed);
+    assert_eq!(
+        driver.check_state("Stop After Current Track"),
+        Some(expected_check)
+    );
+    assert!(!driver.shows("Stops After This Track"));
+    assert_eq!(driver.texts(), texts_before);
+    assert_eq!(driver.with(|p| p.test_now_playing_built.get()), 0);
+    assert_eq!(driver.with(|p| p.test_controls_built.get()), 1);
+    assert_steady_deck(driver, deck_before, window_before, resizes_before);
+}
+
 #[test]
-fn stop_after_current_keeps_deck_height_constant_without_resizing_window() {
+fn stop_after_current_toggles_button_state_without_label_or_resize() {
     let dir = tempfile::tempdir().unwrap();
     let track = write_wav(dir.path(), "01-steady.wav", 2);
     let mut driver = new_driver_sized(dir.path(), 360.0, 720.0);
@@ -719,24 +749,14 @@ fn stop_after_current_keeps_deck_height_constant_without_resizing_window() {
     );
     assert!(!driver.shows("Stops After This Track"));
 
-    driver.press("Stop After Current Track");
-    assert!(driver.with(|p| p.stop_after_current));
-    assert_eq!(
-        driver.check_state("Stop After Current Track"),
-        Some(CheckState::Checked)
+    assert_toggle_stop_after(
+        &mut driver,
+        true,
+        deck_before,
+        window_before,
+        resizes_before,
     );
-    assert!(driver.shows("Stops After This Track"));
-    assert_steady_deck(&driver, deck_before, window_before, resizes_before);
-    let now_after = driver.with(|p| p.test_places["now-playing"]);
-    let badge = driver.with(|p| p.test_places["stop-after-badge"]);
-    assert!((now_after.height - 60.0).abs() <= 0.5);
-    assert!(
-        badge.x >= now_after.x
-            && badge.x + badge.width <= now_after.x + now_after.width + 0.5
-            && badge.y >= now_after.y
-            && badge.y + badge.height <= now_after.y + now_after.height + 0.5,
-        "stop-after badge {badge:?} overflowed now_playing {now_after:?}"
-    );
+    assert!((driver.with(|p| p.test_places["now-playing"].height) - 60.0).abs() <= 0.5);
 
     let id = driver.with(|p| p.queue.items()[0].id);
     driver.send(Message::MetaBatch(vec![(
@@ -752,14 +772,13 @@ fn stop_after_current_keeps_deck_height_constant_without_resizing_window() {
     )]));
     assert_steady_deck(&driver, deck_before, window_before, resizes_before);
 
-    driver.press("Stop After Current Track");
-    assert!(!driver.with(|p| p.stop_after_current));
-    assert_eq!(
-        driver.check_state("Stop After Current Track"),
-        Some(CheckState::Unchecked)
+    assert_toggle_stop_after(
+        &mut driver,
+        false,
+        deck_before,
+        window_before,
+        resizes_before,
     );
-    assert!(!driver.shows("Stops After This Track"));
-    assert_steady_deck(&driver, deck_before, window_before, resizes_before);
 }
 
 #[test]

@@ -58,7 +58,6 @@ queue-track-count =
        *[other] { $count } tracks
     }
 playlist-selected-count = { $count } Selected
-stop-after-badge = Stops After This Track
 
 waveform-accessible-name = Seek position
 spectrum-accessible-name = Live audio spectrum

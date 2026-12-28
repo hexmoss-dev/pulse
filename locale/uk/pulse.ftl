@@ -60,7 +60,6 @@ queue-track-count =
        *[other] { $count } треків
     }
 playlist-selected-count = Вибрано: { $count }
-stop-after-badge = Зупинка після цього треку
 
 waveform-accessible-name = Позиція відтворення
 spectrum-accessible-name = Спектр аудіо в реальному часі

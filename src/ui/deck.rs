@@ -18,7 +18,6 @@ use crate::{
 const COVER_SIDE: f32 = 60.0;
 const COVER_RADIUS: f32 = 12.0;
 const COVER_ICON: f32 = 28.0;
-const SUBTITLE_ROW_HEIGHT: f32 = 20.0;
 const SPECTRUM_HEIGHT: f32 = 24.0;
 const WAVEFORM_HEIGHT: f32 = 28.0;
 const AUDIO_GRAPH_SPACING: f32 = 4.0;
@@ -74,7 +73,6 @@ struct NowPlayingKey {
     track_id: u64,
     queue_rev: u64,
     cover_hash: Option<u64>,
-    stop_after_current: bool,
 }
 
 #[derive(Clone)]
@@ -171,7 +169,6 @@ fn track_deck(pulse: &Pulse, track: &Rc<QueueItem>, stacked: bool) -> View<Messa
             track_id: track.id,
             queue_rev: pulse.queue.revision(),
             cover_hash,
-            stop_after_current: pulse.stop_after_current,
         },
         track: Rc::clone(track),
         cover_bytes: current_cover.map(Arc::clone),
@@ -223,24 +220,6 @@ fn build_now_playing(state: &NowPlayingMemo) -> View<Message> {
         (None, Some(album)) => album.clone(),
         (None, None) => tr!("unknown-artist"),
     };
-    let armed = state.key.stop_after_current.then(|| {
-        let pill =
-            badge(tr!("stop-after-badge"), BadgeKind::Accent).align(Align::End, Align::Center);
-        #[cfg(test)]
-        let pill = pill.on_placed(|at| Message::TestPlaced("stop-after-badge", at));
-        pill
-    });
-    let subtitle_row = row![
-        label(subtitle)
-            .opacity(style::DIM)
-            .ellipsize()
-            .expand_width()
-            .align(Align::Start, Align::Center),
-        ..armed,
-    ]
-    .spacing(8.0)
-    .min_size(0.0, SUBTITLE_ROW_HEIGHT)
-    .align(Align::Fill, Align::Center);
     let now_playing = row![
         cover_card(state.cover_bytes.as_ref()),
         col![
@@ -248,7 +227,10 @@ fn build_now_playing(state: &NowPlayingMemo) -> View<Message> {
                 .font(Font::HEADING)
                 .ellipsize()
                 .align(Align::Start, Align::Center),
-            subtitle_row,
+            label(subtitle)
+                .opacity(style::DIM)
+                .ellipsize()
+                .align(Align::Start, Align::Center),
         ]
         .spacing(4.0)
         .expand_width()
