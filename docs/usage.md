@@ -22,7 +22,7 @@ Track title, artist, album, duration, and embedded cover art are read from file 
 
 The top of the window is the player. It stays the same compact size whether the playlist is shown or not:
 
-- The track playing, with its cover art, title, and artist and album. A Stops After This Track badge shows while Stop After Current Track is on.
+- The track playing, with its cover art, title, and artist and album.
 - A live frequency spectrum, drawn on the GPU while playing and stopped while paused or while the window is hidden.
 - The whole track's waveform, which is the seek bar: clicking or dragging anywhere along it seeks there, and the played part is drawn in the accent color. Waveforms decode once in the background and are cached on disk by file path, modification time, and size, so reopening a track is immediate.
 - Shuffle, Previous, Play or Pause, Next, Repeat (off, repeat playlist, repeat one), and Stop After Current Track, with Mute and the volume slider below them (or beside them when a tiled window is at least 420 pixels wide).
