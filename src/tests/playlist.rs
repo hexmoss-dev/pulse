@@ -544,3 +544,185 @@ fn jump_to_current_track_scrolls_docked_and_detached_views_and_disables_when_idl
     driver.send(Message::ScrollToCurrentTrack);
     assert_eq!(driver.with(|p| p.scroll_request_seq), 3);
 }
+
+fn number_place(driver: &AppDriver<Pulse>, id: u64) -> Placed {
+    driver
+        .with(|p| p.test_number_places.borrow().get(&id).copied())
+        .unwrap_or_else(|| panic!("track number for row {id} was not laid out"))
+}
+
+fn title_place(driver: &AppDriver<Pulse>, id: u64) -> Placed {
+    driver
+        .with(|p| p.test_title_places.borrow().get(&id).copied())
+        .unwrap_or_else(|| panic!("title column for row {id} was not laid out"))
+}
+
+fn assert_playlist_numbering(driver: &AppDriver<Pulse>, expected: &[(&str, &str)]) {
+    let texts = driver.texts();
+    let count_label = format!("{} tracks", expected.len());
+    let start = texts
+        .iter()
+        .position(|text| text == &count_label)
+        .unwrap_or_else(|| panic!("missing count label {count_label:?} in {texts:?}"));
+    let playlist_texts = &texts[start + 1..];
+    let mut cursor = 0;
+    for &(number, title) in expected {
+        let rel = playlist_texts[cursor..]
+            .windows(2)
+            .position(|pair| pair[0] == number && pair[1] == title)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing ({number}, {title}) in playlist texts {:?}",
+                    &playlist_texts[cursor..]
+                )
+            });
+        cursor += rel + 2;
+    }
+}
+
+fn assert_aligned_track_slot(
+    driver: &AppDriver<Pulse>,
+    id: u64,
+    expected_num_width: f32,
+    expected_title_x: f32,
+    window_width: f32,
+) {
+    let row = row_place(driver, id);
+    let num = number_place(driver, id);
+    let title = title_place(driver, id);
+    assert!(
+        (num.width - expected_num_width).abs() <= 0.5,
+        "row {id} number width {} drifted from fixed {expected_num_width}",
+        num.width
+    );
+    assert!(
+        (title.x - expected_title_x).abs() <= 0.5,
+        "row {id} title x {} shifted from {expected_title_x}",
+        title.x
+    );
+    assert!(
+        num.x >= row.x
+            && num.x + num.width < title.x
+            && title.x + title.width <= window_width + 0.5,
+        "row {id} slot geometry invalid: row={row:?} num={num:?} title={title:?}"
+    );
+}
+
+#[test]
+fn track_number_width_reserves_three_digits_and_widens_for_larger_queues() {
+    let three_digit = ui::track_number_width(1);
+    for count in [0, 1, 9, 10, 99, 100, 999] {
+        assert_eq!(ui::track_number_width(count), three_digit);
+    }
+    let four_digit = ui::track_number_width(1_000);
+    assert!(four_digit > three_digit);
+    assert_eq!(ui::track_number_width(9_999), four_digit);
+    assert!(ui::track_number_width(10_000) > four_digit);
+}
+
+fn drag_row_after(driver: &mut AppDriver<Pulse>, from_id: u64, after_id: u64) {
+    let from = row_place(driver, from_id);
+    let target = row_place(driver, after_id);
+    let grab_x = handle_x(from, false);
+    driver.pointer_move(grab_x, from.y + from.height / 2.0);
+    driver.pointer_down(grab_x, from.y + from.height / 2.0);
+    driver.pointer_move(grab_x, from.y + from.height / 2.0 + 12.0);
+    driver.pointer_move(grab_x, target.y + target.height * 0.75);
+    driver.pointer_up();
+}
+
+#[test]
+fn playlist_rows_show_one_based_numbers_and_renumber_across_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 4);
+    let initial = [
+        ("1", "0001-track"),
+        ("2", "0002-track"),
+        ("3", "0003-track"),
+        ("4", "0004-track"),
+    ];
+    let after_move = [
+        ("1", "0001-track"),
+        ("2", "0002-track"),
+        ("3", "0004-track"),
+        ("4", "0003-track"),
+    ];
+    let after_drag = [
+        ("1", "0002-track"),
+        ("2", "0004-track"),
+        ("3", "0001-track"),
+        ("4", "0003-track"),
+    ];
+    let after_remove = [
+        ("1", "0002-track"),
+        ("2", "0001-track"),
+        ("3", "0003-track"),
+    ];
+
+    assert_playlist_numbering(&driver, &initial);
+    driver.send(Message::MoveTrack(ids[3], -1));
+    assert_playlist_numbering(&driver, &after_move);
+
+    drag_row_after(&mut driver, ids[0], ids[3]);
+    assert_playlist_numbering(&driver, &after_drag);
+
+    driver.send(Message::RemoveTrack(ids[3]));
+    assert_playlist_numbering(&driver, &after_remove);
+    assert!(!driver.shows("4"));
+
+    driver.shortcut("<Control>z");
+    assert_playlist_numbering(&driver, &after_drag);
+
+    // Selection mode and detached playlist preserve 1-based numbers and aligned titles.
+    driver.press("Select Tracks");
+    let expected_w = ui::track_number_width(4);
+    let select_title_x = title_place(&driver, ids[1]).x;
+    for &id in &ids {
+        assert_aligned_track_slot(&driver, id, expected_w, select_title_x, 360.0);
+    }
+    driver.press("Done");
+    driver.press("Detach Playlist");
+    assert_playlist_numbering(&driver, &after_drag);
+}
+
+#[test]
+fn playlist_track_numbers_keep_titles_aligned_across_three_and_four_digit_queues() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut driver, ids) = large_docked_playlist(dir.path(), 600);
+    let width_3 = ui::track_number_width(600);
+    let title_x_3 = title_place(&driver, ids[0]).x;
+    assert_aligned_track_slot(&driver, ids[0], width_3, title_x_3, 360.0);
+    assert_aligned_track_slot(&driver, ids[1], width_3, title_x_3, 360.0);
+
+    // Jump to a 3-digit active track and verify bold active styling does not shift titles.
+    driver.send(Message::SelectTrack(ids[299]));
+    driver.with(|p| {
+        p.test_row_places.borrow_mut().clear();
+        p.test_number_places.borrow_mut().clear();
+        p.test_title_places.borrow_mut().clear();
+    });
+    driver.press("Jump to Current Track");
+    driver.settle();
+    assert!(driver.shows("300"));
+    assert_aligned_track_slot(&driver, ids[299], width_3, title_x_3, 360.0);
+    assert_aligned_track_slot(&driver, ids[298], width_3, title_x_3, 360.0);
+
+    // A 1,050-track playlist widens uniformly to 4 digits without shifting row 1 vs row 1005.
+    let dir4 = tempfile::tempdir().unwrap();
+    let (mut driver4, ids4) = large_docked_playlist(dir4.path(), 1_050);
+    let width_4 = ui::track_number_width(1_050);
+    let title_x_4 = title_place(&driver4, ids4[0]).x;
+    assert_aligned_track_slot(&driver4, ids4[0], width_4, title_x_4, 360.0);
+
+    driver4.send(Message::SelectTrack(ids4[1_004]));
+    driver4.with(|p| {
+        p.test_row_places.borrow_mut().clear();
+        p.test_number_places.borrow_mut().clear();
+        p.test_title_places.borrow_mut().clear();
+    });
+    driver4.press("Jump to Current Track");
+    driver4.settle();
+    assert!(driver4.shows("1005"));
+    assert_aligned_track_slot(&driver4, ids4[1_004], width_4, title_x_4, 360.0);
+    assert_aligned_track_slot(&driver4, ids4[1_003], width_4, title_x_4, 360.0);
+}

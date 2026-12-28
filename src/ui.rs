@@ -17,7 +17,7 @@ pub use self::playlist::{
     track_list_memo, track_row_key,
 };
 #[cfg(test)]
-pub use self::playlist::{playing_track_scroll_offset, pressed_with};
+pub use self::playlist::{playing_track_scroll_offset, pressed_with, track_number_width};
 pub use self::preferences::preferences_dialog;
 pub use self::standalone::{STANDALONE_WIDE_WIDTH, StandalonePlayback};
 use crate::{DropState, Message, PendingConfirm, Pulse, tr};

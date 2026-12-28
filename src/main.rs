@@ -276,6 +276,10 @@ pub enum Message {
     TestPlaced(&'static str, Placed),
     #[cfg(test)]
     TestRowPlaced(u64, Placed),
+    #[cfg(test)]
+    TestNumberPlaced(u64, Placed),
+    #[cfg(test)]
+    TestTitlePlaced(u64, Placed),
 }
 
 #[expect(
@@ -357,6 +361,10 @@ pub struct Pulse {
     pub(crate) test_places: HashMap<&'static str, Placed>,
     #[cfg(test)]
     pub(crate) test_row_places: RefCell<HashMap<u64, Placed>>,
+    #[cfg(test)]
+    pub(crate) test_number_places: RefCell<HashMap<u64, Placed>>,
+    #[cfg(test)]
+    pub(crate) test_title_places: RefCell<HashMap<u64, Placed>>,
     #[cfg(test)]
     pub(crate) test_rows_built: Rc<Cell<usize>>,
     #[cfg(test)]
@@ -539,6 +547,10 @@ impl Pulse {
             test_places: HashMap::new(),
             #[cfg(test)]
             test_row_places: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            test_number_places: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            test_title_places: RefCell::new(HashMap::new()),
             #[cfg(test)]
             test_rows_built: Rc::new(Cell::new(0)),
             #[cfg(test)]

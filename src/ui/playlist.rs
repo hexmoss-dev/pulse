@@ -17,11 +17,24 @@ const SELECTED_TINT: f32 = 0.3;
 const LIST_SIDES: f32 = 12.0;
 /// Trailing space on lifted multi-row previews so durations clear the count badge.
 const BADGE_CLEARANCE: f32 = 32.0;
+/// Minimum digit slots reserved for track indices so 1..=999 playlists share
+/// one right-aligned column width without shifting titles.
+const TRACK_NUMBER_MIN_DIGITS: u32 = 3;
+const TRACK_NUMBER_DIGIT_WIDTH: f32 = 8.0;
+const TRACK_NUMBER_PAD: f32 = 4.0;
 /// Measured two-line track row height at default text scale (excluding the
 /// 1 px separator that `Reorder::lazy_card` adds to each slot estimate) so
 /// lazy scroll extents match materialized rows without drift.
 const TRACK_ROW_CONTENT_HEIGHT: f32 = 47.0;
 const TRACK_ROW_SEPARATOR: f32 = 1.0;
+
+/// Fixed width for the right-aligned tabular track number column of a queue
+/// holding `total` items (at least 3 digits wide, widening for 1,000+ tracks).
+pub fn track_number_width(total: usize) -> f32 {
+    let digits = total.max(1).ilog10() + 1;
+    let slots = digits.max(TRACK_NUMBER_MIN_DIGITS);
+    slots as f32 * TRACK_NUMBER_DIGIT_WIDTH + TRACK_NUMBER_PAD
+}
 
 fn estimated_track_row_height() -> f32 {
     row_height().max(TRACK_ROW_CONTENT_HEIGHT)
@@ -507,6 +520,7 @@ fn build_track_card(data: &TrackListMemo) -> View<Message> {
     let items = Rc::clone(&data.items);
     let selected = Rc::clone(&data.selected);
     let total = items.len();
+    let number_width = track_number_width(total);
     let current = data.key.current_id;
     let selecting = data.key.selecting;
     let estimated_row_height = f32::from_bits(data.key.row_height_bits);
@@ -531,6 +545,7 @@ fn build_track_card(data: &TrackListMemo) -> View<Message> {
                     item,
                     index,
                     total,
+                    number_width,
                     active,
                     is_selected,
                     selecting,
@@ -559,32 +574,21 @@ pub fn pressed_with(id: u64, keys: Modifiers) -> Message {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "row builder takes hoisted localized strings and per-row state directly"
-)]
-fn track_row(
-    item: &QueueItem,
-    index: usize,
-    total: usize,
-    active: bool,
-    selected: bool,
-    selecting: bool,
-    trailing: RowTrailing,
-    unknown_artist: &str,
-    track_actions: &str,
-) -> View<Message> {
-    let id = item.id;
-    let title = label(item.title.clone())
-        .ellipsize()
-        .align(Align::Start, Align::Center);
-    let title = if active {
-        title.font(Font::HEADING).color(paint::ACCENT_TEXT)
+fn track_number_label(index: usize, width: f32, active: bool) -> Label<Message> {
+    let number = label((index + 1).to_string())
+        .min_width(width)
+        .align(Align::End, Align::Center);
+    if active {
+        number
+            .font(Font::SMALL.weight(Weight::SEMI_BOLD).tabular())
+            .color(paint::ACCENT_TEXT)
     } else {
-        title
-    };
-    let artist = item.artist.as_deref().unwrap_or(unknown_artist).to_owned();
-    let duration = item.duration.map(|duration| {
+        number.font(Font::SMALL.tabular()).opacity(style::DIM)
+    }
+}
+
+fn track_duration_label(item: &QueueItem, trailing: RowTrailing) -> Option<Label<Message>> {
+    item.duration.map(|duration| {
         let text = label(format_duration(duration))
             .font(Font::SMALL.tabular())
             .opacity(style::DIM);
@@ -594,37 +598,107 @@ fn track_row(
         } else {
             text.on_placed(|at| Message::TestPlaced("lifted-duration", at))
         };
+        #[cfg(not(test))]
+        let _ = trailing;
         text
-    });
-    let area = row![
-        col![
-            title,
-            label(artist)
-                .font(Font::SMALL)
-                .opacity(style::DIM)
-                .ellipsize()
-                .align(Align::Start, Align::Center),
-        ]
-        .spacing(2.0)
-        .expand_width(),
-        ..duration,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row content helper takes hoisted localized artist and per-row state directly"
+)]
+fn track_row_area(
+    item: &QueueItem,
+    index: usize,
+    number_width: f32,
+    active: bool,
+    selected: bool,
+    selecting: bool,
+    trailing: RowTrailing,
+    unknown_artist: &str,
+) -> View<Message> {
+    let id = item.id;
+    let number = track_number_label(index, number_width, active);
+    #[cfg(test)]
+    let number = if trailing == RowTrailing::Actions {
+        number.on_placed(move |at| Message::TestNumberPlaced(id, at))
+    } else {
+        number
+    };
+    let title = label(item.title.clone())
+        .ellipsize()
+        .align(Align::Start, Align::Center);
+    let title = if active {
+        title.font(Font::HEADING).color(paint::ACCENT_TEXT)
+    } else {
+        title
+    };
+    let artist = item.artist.as_deref().unwrap_or(unknown_artist).to_owned();
+    let track_info = col![
+        title,
+        label(artist)
+            .font(Font::SMALL)
+            .opacity(style::DIM)
+            .ellipsize()
+            .align(Align::Start, Align::Center),
     ]
-    .spacing(8.0)
-    .expand_width()
-    .align(Align::Fill, Align::Center)
-    .accessible_name(item.title.clone())
-    .selected(selected)
-    .focusable(false)
-    .cursor(Cursor::Pointer);
+    .spacing(2.0)
+    .expand_width();
+    #[cfg(test)]
+    let track_info = if trailing == RowTrailing::Actions {
+        track_info.on_placed(move |at| Message::TestTitlePlaced(id, at))
+    } else {
+        track_info
+    };
+    let duration = track_duration_label(item, trailing);
+    let area = row![number, track_info, ..duration]
+        .spacing(8.0)
+        .expand_width()
+        .align(Align::Fill, Align::Center)
+        .accessible_name(item.title.clone())
+        .selected(selected)
+        .focusable(false)
+        .cursor(Cursor::Pointer);
     // Choosing rows, a press of any kind chooses; otherwise a click selects,
     // a double click plays, and a tap plays at once.
-    let area = if selecting {
-        area.on_press(Message::ToggleTrackSelected(id))
+    if selecting {
+        area.on_press(Message::ToggleTrackSelected(id)).into()
     } else {
         area.on_press_with(move |keys| pressed_with(id, keys))
             .on_double_click(Message::SelectTrack(id))
             .on_touch_press(Message::SelectTrack(id))
-    };
+            .into()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "row builder takes hoisted localized strings and per-row state directly"
+)]
+fn track_row(
+    item: &QueueItem,
+    index: usize,
+    total: usize,
+    number_width: f32,
+    active: bool,
+    selected: bool,
+    selecting: bool,
+    trailing: RowTrailing,
+    unknown_artist: &str,
+    track_actions: &str,
+) -> View<Message> {
+    let id = item.id;
+    let area = track_row_area(
+        item,
+        index,
+        number_width,
+        active,
+        selected,
+        selecting,
+        trailing,
+        unknown_artist,
+    );
     let check = selecting.then(|| {
         check(selected)
             .accessible_name(item.title.clone())
@@ -702,6 +776,7 @@ pub fn lifted_row(pulse: &Pulse) -> Option<View<Message>> {
             item,
             index,
             total,
+            track_number_width(total),
             current == Some(*id),
             pulse.is_selected(*id),
             pulse.selecting,

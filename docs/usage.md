@@ -33,7 +33,7 @@ Pressing Previous (`Ctrl+Left`) restarts the current track when playback is more
 
 The playlist button on the toolbar, or `F8`, shows or hides the playlist under the player. The main window has a fixed size and does not resize or maximize: it is 360 pixels wide, locks to the player height with the playlist hidden, and switches to 360 by 720 pixels with the playlist docked.
 
-The playlist's header shows how many tracks it holds, and has Select Tracks, Clear Playlist, and Detach Playlist. Clearing the playlist or removing multiple selected tracks asks for confirmation; removing tracks, replacing, or clearing can be undone with `Ctrl+Z` before quitting. Each row has a drag handle at its start, its title, artist, and duration, and a Track Actions menu with Move Up, Move Down, and Remove from Playlist. The track playing is highlighted.
+The playlist's header shows how many tracks it holds, and has Select Tracks, Clear Playlist, and Detach Playlist. Clearing the playlist or removing multiple selected tracks asks for confirmation; removing tracks, replacing, or clearing can be undone with `Ctrl+Z` before quitting. Each row has a drag handle at its start, its track number, title, artist, and duration, and a Track Actions menu with Move Up, Move Down, and Remove from Playlist. The track playing is highlighted.
 
 With a mouse or touchpad:
 
