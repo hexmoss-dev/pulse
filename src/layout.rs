@@ -479,16 +479,31 @@ impl Pulse {
                 false
             }
             #[cfg(test)]
-            Message::TestPlaced(name, placed) => {
-                self.test_places.insert(name, placed);
+            other => {
+                self.apply_test_placement_message(&other);
                 false
             }
-            #[cfg(test)]
-            Message::TestRowPlaced(id, placed) => {
-                self.test_row_places.borrow_mut().insert(id, placed);
-                false
-            }
+            #[cfg(not(test))]
             _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn apply_test_placement_message(&mut self, message: &Message) {
+        match message {
+            Message::TestPlaced(name, placed) => {
+                self.test_places.insert(name, *placed);
+            }
+            Message::TestRowPlaced(id, placed) => {
+                self.test_row_places.borrow_mut().insert(*id, *placed);
+            }
+            Message::TestNumberPlaced(id, placed) => {
+                self.test_number_places.borrow_mut().insert(*id, *placed);
+            }
+            Message::TestTitlePlaced(id, placed) => {
+                self.test_title_places.borrow_mut().insert(*id, *placed);
+            }
+            _ => {}
         }
     }
 
