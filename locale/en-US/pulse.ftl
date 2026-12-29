@@ -22,6 +22,7 @@ action-hide-playlist = Hide Playlist
 action-detach-playlist = Detach Playlist
 action-attach-playlist = Attach Playlist
 action-select-tracks = Select Tracks
+action-select-all = Select All
 action-jump-to-current = Jump to Current Track
 action-done = Done
 action-cancel = Cancel
@@ -46,6 +47,10 @@ action-remove-selected = Remove
 action-move-up = Move Up
 action-move-down = Move Down
 action-configure-shortcuts = Configure Global Shortcuts
+
+menu-file = File
+menu-view = View
+menu-repeat = Repeat
 
 dialog-open-files = Open Audio Files
 dialog-open-folder = Open Audio Folder

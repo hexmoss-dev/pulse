@@ -22,6 +22,7 @@ action-hide-playlist = Скрыть список воспроизведения
 action-detach-playlist = Открепить список воспроизведения
 action-attach-playlist = Прикрепить список воспроизведения
 action-select-tracks = Выбрать треки
+action-select-all = Выбрать всё
 action-jump-to-current = Перейти к текущему треку
 action-done = Готово
 action-cancel = Отмена
@@ -46,6 +47,10 @@ action-remove-selected = Убрать
 action-move-up = Переместить выше
 action-move-down = Переместить ниже
 action-configure-shortcuts = Настроить глобальные сочетания
+
+menu-file = Файл
+menu-view = Вид
+menu-repeat = Повтор
 
 dialog-open-files = Открыть аудиофайлы
 dialog-open-folder = Открыть папку с аудио

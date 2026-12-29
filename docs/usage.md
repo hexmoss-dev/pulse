@@ -12,7 +12,7 @@
 
 Files and folders given on the command line, opened from other apps, or dropped on either Pulse window replace the playlist or are added to it as the Default Action preference says. `--replace` and `--append` override it for one launch; the last of them given wins. When Pulse is already running, a second launch hands its files to the running window.
 
-The window menu has Open Files and Open Folder (`Ctrl+O`, `Ctrl+Shift+O`), which replace the playlist, and Add Files and Add Folder, which add to it. The `+` button on the toolbar adds files too. Replacing a playlist with more than one track from Open Files, Open Folder, or drag and drop asks for confirmation before discarding the current playlist; external `--replace` launches replace immediately and show an undo toast.
+The File menu has Open Files and Open Folder (`Ctrl+O`, `Ctrl+Shift+O`), which replace the playlist, and Add Files and Add Folder, which add to it. The `+` button on the toolbar adds files too. Replacing a playlist with more than one track from Open Files, Open Folder, or drag and drop asks for confirmation before discarding the current playlist; external `--replace` launches replace immediately and show an undo toast.
 
 Folders are scanned recursively up to 8 levels deep in natural name order (skipping symlink cycles). Supported formats are MP3, FLAC, Ogg Vorbis, Opus, AAC, ALAC, WAV, M4A, MP4 audio, Matroska (`.mka`), and WebM audio.
 
@@ -56,7 +56,7 @@ Attach Playlist (`Ctrl+Shift+D`), dragging the playlist window's header onto the
 
 ## Preferences
 
-Preferences in the window menu sets:
+Preferences (`Ctrl+,`) sets:
 
 - Default Action: whether files opened from other apps or dropped on a window replace the playlist or are added to it.
 - Keep in Background: open files from other apps without bringing the window forward.
@@ -95,11 +95,13 @@ Both windows take these keys.
 | Show or hide the playlist | `F8` |
 | Detach or attach the playlist | `Ctrl+Shift+D` |
 | Select the previous or next track | `Up`, `Down` |
+| Select all tracks | `Ctrl+A` |
 | Play the selected track | `Enter` |
 | Move the selected tracks up or down | `Alt+Up`, `Alt+Down` |
 | Remove the selected tracks | `Delete` |
 | Clear the playlist | `Ctrl+L` |
 | Undo removing tracks, replacing, or clearing the playlist | `Ctrl+Z` |
+| Preferences | `Ctrl+,` |
 | Quit | `Ctrl+Q` |
 
 ## State and cache paths

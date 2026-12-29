@@ -7,8 +7,8 @@ use std::{sync::OnceLock, time::Duration};
 use meridian_toolkit::{prelude::*, surface::WindowOptions, toolbar_height};
 
 use crate::{
-    MIN_WINDOW_WIDTH, Message, Pulse, SEEK_SECONDS, UndoToastKind, VOLUME_STEP, config::Config, tr,
-    ui,
+    MIN_WINDOW_WIDTH, Message, Pulse, SEEK_SECONDS, UndoToastKind, VOLUME_STEP, config::Config,
+    menu_bar, tr, ui,
 };
 
 pub(crate) const PLAYLIST_WINDOW: &str = "playlist";
@@ -45,41 +45,6 @@ impl Pulse {
             })
     }
 
-    fn menu(&self) -> Vec<Vec<MenuItem<Message>>> {
-        let open = vec![
-            MenuItem::new(
-                tr!("action-open-files"),
-                Message::ChooseFiles { replace: true },
-            ),
-            MenuItem::new(
-                tr!("action-open-folder"),
-                Message::ChooseFolder { replace: true },
-            ),
-            MenuItem::new(
-                tr!("action-add-files"),
-                Message::ChooseFiles { replace: false },
-            ),
-            MenuItem::new(
-                tr!("action-add-folder"),
-                Message::ChooseFolder { replace: false },
-            ),
-        ];
-        let mut playlist = Vec::new();
-        if self.can_undo() {
-            playlist.push(MenuItem::new(tr!("action-undo"), Message::Undo));
-        }
-        if !self.queue.is_empty() {
-            playlist.push(
-                MenuItem::new(tr!("action-clear-playlist"), Message::ClearQueue).destructive(),
-            );
-        }
-        let preferences = vec![MenuItem::new(
-            tr!("action-preferences"),
-            Message::SetPreferencesOpen(true),
-        )];
-        vec![open, playlist, preferences]
-    }
-
     fn playlist_window(&self) -> ExtraWindow<Message> {
         let standalone = self.playlist_standalone();
         let window_title = if standalone {
@@ -101,7 +66,9 @@ impl Pulse {
                 .flatten(),
             preferences: (standalone && self.preferences_open)
                 .then(|| ui::preferences_dialog(self)),
-            menu: standalone.then(|| self.menu()),
+            menu: menu_bar::quick_menu(),
+            menu_bar: menu_bar::build(self),
+            preferences_item: menu_bar::app_menu_preferences(),
             selecting: self.selecting,
             escape_exits_selecting: self.selecting && self.reorder.dragging().is_none(),
             visible: self.playlist_visible,
@@ -143,7 +110,9 @@ struct PlaylistWindowState {
     undo_toast: Option<(u64, UndoToastKind)>,
     confirm: Option<View<Message>>,
     preferences: Option<View<Message>>,
-    menu: Option<Vec<Vec<MenuItem<Message>>>>,
+    menu: Vec<Vec<MenuItem<Message>>>,
+    menu_bar: Vec<TopMenu<Message>>,
+    preferences_item: MenuItem<Message>,
     selecting: bool,
     escape_exits_selecting: bool,
     visible: bool,
@@ -229,15 +198,17 @@ fn build_playlist_window_body(state: PlaylistWindowState, win_cx: &Context) -> B
     }
     let body = Body::page(page)
         .window_title(state.window_title)
+        .menu(state.menu)
+        .menu_bar(state.menu_bar)
+        .app_menu_preferences(state.preferences_item)
         .shortcuts(shortcut_sections())
         .over(over)
         .on_window_change(Message::PlaylistWindowChanged)
         .window_min_size(MIN_WINDOW_WIDTH, PLAYLIST_WINDOW_MIN_HEIGHT)
         .on_close(Message::PlaylistCloseRequested)
         .shortcut("<Control>q", Message::Quit)
-        .when_some(state.menu, |body, sections| {
-            body.menu(sections)
-                .menu_footer([MenuItem::new(tr!("action-quit"), Message::Quit)])
+        .when(state.standalone, |body| {
+            body.menu_footer([MenuItem::new(tr!("action-quit"), Message::Quit)])
         });
     bind_shortcuts(body, state.visible, state.escape_exits_selecting)
 }
@@ -297,7 +268,9 @@ impl App for Pulse {
         // docked floating modes so edge resize and maximizing stay disabled.
         let body = Body::page(self.main_page(cx))
             .window_title(window_title)
-            .menu(self.menu())
+            .menu(menu_bar::quick_menu())
+            .menu_bar(menu_bar::build(self))
+            .app_menu_preferences(menu_bar::app_menu_preferences())
             .shortcuts(shortcut_sections())
             .over(over)
             .on_window_change(Message::WindowChanged)
@@ -366,7 +339,7 @@ fn playback_shortcuts() -> [(&'static [&'static str], Message); 11] {
     ]
 }
 
-fn playlist_shortcuts() -> [(&'static [&'static str], Message); 12] {
+fn playlist_shortcuts() -> [(&'static [&'static str], Message); 14] {
     [
         (&["<Control>o"], Message::ChooseFiles { replace: true }),
         (
@@ -377,12 +350,14 @@ fn playlist_shortcuts() -> [(&'static [&'static str], Message); 12] {
         (&["<Control><Shift>d"], Message::TogglePlaylistDetached),
         (&["Up"], Message::SelectAdjacent(-1)),
         (&["Down"], Message::SelectAdjacent(1)),
+        (&["<Control>a"], Message::SelectAllTracks),
         (&["Return", "KP_Enter"], Message::PlaySelected),
         (&["<Alt>Up"], Message::MoveSelectedTracks(-1)),
         (&["<Alt>Down"], Message::MoveSelectedTracks(1)),
         (&["Delete"], Message::RemoveSelectedTracks),
         (&["<Control>l"], Message::ClearQueue),
         (&["<Control>z"], Message::Undo),
+        (&["<Control>comma"], Message::SetPreferencesOpen(true)),
     ]
 }
 
@@ -407,12 +382,14 @@ fn build_shortcut_sections() -> Vec<ShortcutSection> {
         tr!("shortcut-detach-playlist"),
         tr!("shortcut-select-previous"),
         tr!("shortcut-select-next"),
+        tr!("action-select-all"),
         tr!("shortcut-play-selected"),
         tr!("shortcut-move-selected-up"),
         tr!("shortcut-move-selected-down"),
         tr!("shortcut-remove-selected"),
         tr!("action-clear-playlist"),
         tr!("action-undo"),
+        tr!("action-preferences"),
     ];
     let section = |title: String,
                    labels: &[String],
@@ -456,6 +433,7 @@ fn bind_shortcuts(
         let needs_visible_playlist = matches!(
             message,
             Message::SelectAdjacent(_)
+                | Message::SelectAllTracks
                 | Message::PlaySelected
                 | Message::MoveSelectedTracks(_)
                 | Message::RemoveSelectedTracks

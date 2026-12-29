@@ -10,6 +10,7 @@ mod global_shortcuts;
 mod i18n;
 mod layout;
 mod library;
+mod menu_bar;
 mod metadata;
 mod mpris;
 mod playback;
@@ -43,7 +44,7 @@ use crate::{
     global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState},
     metadata::TrackMeta,
     mpris::{MprisCommand, MprisService, MprisState, PlaybackStatus},
-    queue::{PersistedState, Queue, QueueItem, QueueSnapshot, StateSaver},
+    queue::{PersistedState, Queue, QueueItem, QueueSnapshot, RepeatMode, StateSaver},
     spectrum::{SPECTRUM_BARS, SpectrumAnalyzer},
     waveform::Waveform,
 };
@@ -99,28 +100,12 @@ fn main() -> ExitCode {
         0
     };
 
-    let translators = tr!("translator-credits");
-    let translators = if translators == "translator-credits" {
-        String::new()
-    } else {
-        translators
-    };
-    let about = About::default()
-        .icon(ID)
-        .version(env!("CARGO_PKG_VERSION"))
-        .website("https://github.com/hexmoss-dev/pulse")
-        .issues("https://github.com/hexmoss-dev/pulse/issues")
-        .license("GPL-3.0-or-later")
-        .copyright("© sachesi")
-        .comments(tr!("about-summary"))
-        .translators(translators);
-
     Program::new(ID)
         .name(tr!("app-title"))
         .size(DEFAULT_WINDOW_SIZE.0, initial_height)
         .min_size(MIN_WINDOW_WIDTH, initial_height)
         .max_size(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
-        .about(about)
+        .about(app_about())
         .keeps_running()
         .keep_in_background(initial_config.keep_in_background)
         .on_arguments_in(|arguments, cwd| {
@@ -245,6 +230,7 @@ pub enum Message {
     Undo,
     ToggleShuffle,
     CycleRepeat,
+    SetRepeat(RepeatMode),
     SetVolume(f32),
     ScrubVolume(f32, bool),
     AdjustVolume(f32),
@@ -793,6 +779,11 @@ impl Pulse {
                 self.sync_mpris();
                 self.persist_state();
             }
+            Message::SetRepeat(mode) => {
+                self.queue.set_repeat(mode);
+                self.sync_mpris();
+                self.persist_state();
+            }
             Message::SetVolume(value) => self.set_volume(value, true),
             Message::ScrubVolume(value, held) => self.set_volume(value, !held),
             Message::AdjustVolume(delta) => self.set_volume(self.volume + delta, true),
@@ -840,6 +831,25 @@ impl Pulse {
         }
         true
     }
+}
+
+pub(crate) fn app_about() -> About {
+    let translators = tr!("translator-credits");
+    let translators = if translators == "translator-credits" {
+        String::new()
+    } else {
+        translators
+    };
+    About::default()
+        .name(tr!("app-title"))
+        .icon(ID)
+        .version(env!("CARGO_PKG_VERSION"))
+        .website("https://github.com/hexmoss-dev/pulse")
+        .issues("https://github.com/hexmoss-dev/pulse/issues")
+        .license("GPL-3.0-or-later")
+        .copyright("© sachesi")
+        .comments(tr!("about-summary"))
+        .translators(translators)
 }
 
 fn default_state_file() -> PathBuf {
