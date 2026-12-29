@@ -81,6 +81,9 @@ global-shortcuts-ready = Управляйте воспроизведением �
 global-shortcuts-fixed = Клавиши воспроизведения задаются в системных параметрах.
 global-shortcuts-declined = Клавиши воспроизведения отклонены.
 global-shortcuts-unavailable = Глобальные сочетания недоступны в этой системе.
+global-shortcuts-not-set = Не задано
+global-shortcut-play = Воспроизвести / сначала
+global-shortcut-pause = Пауза / продолжить
 
 shortcut-section-playback = Воспроизведение
 shortcut-section-playlist = Список воспроизведения

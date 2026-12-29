@@ -1,7 +1,7 @@
 //! The preferences dialog: how opened files change the playlist, keeping the
 //! window in the background, and the desktop's global shortcuts.
 
-use meridian_toolkit::prelude::*;
+use meridian_toolkit::{prelude::*, style};
 
 use crate::{Message, Pulse, config::OpenMode, global_shortcuts::GlobalShortcutsStatus, tr};
 
@@ -55,14 +55,33 @@ fn global_shortcuts_section(pulse: &Pulse) -> Section<Message> {
         GlobalShortcutsStatus::Declined => tr!("global-shortcuts-declined"),
         GlobalShortcutsStatus::Unavailable => tr!("global-shortcuts-unavailable"),
     };
-    let shown = section(tr!("preferences-global-shortcuts")).description(status);
+    let mut shown = section(tr!("preferences-global-shortcuts")).description(status);
+    if pulse.global_shortcuts_state.status == GlobalShortcutsStatus::Ready
+        && !pulse.global_shortcuts_state.shortcuts.is_empty()
+    {
+        let shortcut_rows: Vec<View<Message>> = pulse
+            .global_shortcuts_state
+            .shortcuts
+            .iter()
+            .map(|shortcut| {
+                let trigger = if shortcut.trigger_description.is_empty() {
+                    label(tr!("global-shortcuts-not-set")).opacity(style::DIM)
+                } else {
+                    label(shortcut.trigger_description.clone())
+                };
+                list_row(shortcut.description.clone())
+                    .suffix(trigger)
+                    .into()
+            })
+            .collect();
+        shown = shown.rows(shortcut_rows);
+    }
     if configurable {
-        shown.content(
+        shown = shown.content(
             button(tr!("action-configure-shortcuts"))
                 .align(Align::Start, Align::Center)
                 .on_press(Message::ConfigureGlobalShortcuts),
-        )
-    } else {
-        shown
+        );
     }
+    shown
 }

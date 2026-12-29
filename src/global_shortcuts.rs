@@ -4,65 +4,55 @@
 //! bind keys in system settings or via `ConfigureShortcuts` (when portal
 //! version >= 2) without colliding with desktop shortcuts.
 
+mod protocol;
+
 use std::{
-    collections::HashMap,
-    future::Future,
-    pin::Pin,
+    collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
-    task::Poll,
 };
 
-use meridian_toolkit::subscription::Stream;
-use zbus::{
-    Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
-    message::{Message, Type as MessageType},
-};
+use zbus::{Connection, MessageStream, OwnedObjectPath, message::Message};
 
+use self::protocol::{
+    BindOutcome, Either, OwnerTransition, PORTAL_DEST, RequestContext, SessionCreateOutcome,
+    bind_shortcuts, close_session, configure_shortcuts, create_session, handle_portal_signal,
+    is_sandboxed, next_message, owner_appeared, owner_transition, probe_portal, push_bounded,
+    register_host_app, select_either, subscribe_owner_changes, subscribe_session_streams,
+};
 use crate::tr;
 
-const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const PORTAL_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
-const HOST_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
-const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
-const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
-const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
 const CONFIGURE_MIN_VERSION: u32 = 2;
 
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
-
-type PortalShortcutList = Vec<(String, HashMap<String, OwnedVariant>)>;
-
 /// Discrete global shortcut actions exposed to the desktop portal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShortcutAction {
+    Previous,
     Play,
     Pause,
     Stop,
-    Previous,
     Next,
     StopAfterCurrent,
 }
 
 impl ShortcutAction {
     pub const ALL: [Self; 6] = [
+        Self::Previous,
         Self::Play,
         Self::Pause,
         Self::Stop,
-        Self::Previous,
         Self::Next,
         Self::StopAfterCurrent,
     ];
 
     pub const fn id(self) -> &'static str {
         match self {
+            Self::Previous => "previous",
             Self::Play => "play",
             Self::Pause => "pause",
             Self::Stop => "stop",
-            Self::Previous => "previous",
             Self::Next => "next",
             Self::StopAfterCurrent => "stop-after-current",
         }
@@ -70,10 +60,10 @@ impl ShortcutAction {
 
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
+            "previous" => Some(Self::Previous),
             "play" => Some(Self::Play),
             "pause" => Some(Self::Pause),
             "stop" => Some(Self::Stop),
-            "previous" => Some(Self::Previous),
             "next" => Some(Self::Next),
             "stop-after-current" => Some(Self::StopAfterCurrent),
             _ => None,
@@ -82,10 +72,10 @@ impl ShortcutAction {
 
     pub fn description(self) -> String {
         match self {
-            Self::Play => tr!("action-play"),
-            Self::Pause => tr!("action-pause"),
-            Self::Stop => tr!("action-stop"),
             Self::Previous => tr!("action-previous"),
+            Self::Play => tr!("global-shortcut-play"),
+            Self::Pause => tr!("global-shortcut-pause"),
+            Self::Stop => tr!("action-stop"),
             Self::Next => tr!("action-next"),
             Self::StopAfterCurrent => tr!("action-stop-after-current"),
         }
@@ -155,21 +145,18 @@ impl GlobalShortcutsService {
         let stop = Arc::new(AtomicBool::new(false));
         let bg_stop = Arc::clone(&stop);
         let on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync> = Arc::new(on_event);
-        meridian_loop::spawn_off_thread(move || {
-            zbus::block_on(async move {
-                let bus = match Connection::session().await {
-                    Ok(bus) => bus,
-                    Err(error) => {
-                        tracing::debug!(
-                            "session D-Bus unavailable; GlobalShortcuts disabled: {error}"
-                        );
-                        on_event(GlobalShortcutsEvent::Unavailable);
-                        return;
-                    }
-                };
-                run_portal_loop(bus, PORTAL_DEST.to_owned(), rx, bg_stop, on_event).await;
-            });
-        });
+        meridian_loop::bus::spawn(async move {
+            let bus = match Connection::session().await {
+                Ok(bus) => bus,
+                Err(error) => {
+                    tracing::debug!("session D-Bus unavailable; GlobalShortcuts disabled: {error}");
+                    on_event(GlobalShortcutsEvent::Unavailable);
+                    return;
+                }
+            };
+            run_portal_loop(bus, PORTAL_DEST.to_owned(), rx, bg_stop, on_event).await;
+        })
+        .detach();
         Self { commands, stop }
     }
 
@@ -194,9 +181,8 @@ impl GlobalShortcutsService {
         let stop = Arc::new(AtomicBool::new(false));
         let bg_stop = Arc::clone(&stop);
         let on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync> = Arc::new(on_event);
-        meridian_loop::spawn_off_thread(move || {
-            zbus::block_on(run_portal_loop(bus, destination, rx, bg_stop, on_event));
-        });
+        meridian_loop::bus::spawn(run_portal_loop(bus, destination, rx, bg_stop, on_event))
+            .detach();
         Self { commands, stop }
     }
 
@@ -218,74 +204,326 @@ struct PortalSession {
     owner: String,
     version: u32,
     handle: OwnedObjectPath,
-    owner_changes: MessageStream,
     signal_stream: MessageStream,
+    session_closed: MessageStream,
 }
 
-async fn connect_portal_session(
-    bus: &Connection,
-    dest: &str,
-    rx: &async_channel::Receiver<Command>,
-    stop: &AtomicBool,
-    on_event: &Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
-) -> Option<PortalSession> {
-    let mut owner_changes = match subscribe_owner_changes(bus, dest).await {
-        Ok(stream) => stream,
-        Err(error) => {
-            tracing::warn!("GlobalShortcuts NameOwnerChanged subscription failed: {error}");
-            on_event(GlobalShortcutsEvent::Unavailable);
-            return None;
+enum ConnectOutcome {
+    Ready(Box<PortalSession>),
+    Declined { owner: String },
+    RetryNow,
+    Failed { failed_owner: Option<String> },
+    Shutdown,
+}
+
+enum SessionEnd {
+    Shutdown,
+    OwnerLost,
+    OwnerReplaced,
+    SessionClosed,
+}
+
+enum DeclinedEnd {
+    Shutdown,
+    OwnerLost,
+    OwnerReplaced,
+}
+
+struct PortalLoop<'a> {
+    bus: &'a Connection,
+    dest: &'a str,
+    rx: &'a async_channel::Receiver<Command>,
+    stop: &'a AtomicBool,
+    on_event: &'a Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
+}
+
+impl PortalLoop<'_> {
+    fn emit_unavailable(&self) {
+        if !self.stop.load(Ordering::Acquire) {
+            (self.on_event)(GlobalShortcutsEvent::Unavailable);
         }
-    };
-    if !is_sandboxed() {
-        register_host_app(bus, dest).await;
     }
-    let Some((owner, version)) = probe_portal(bus, dest).await else {
-        on_event(GlobalShortcutsEvent::Unavailable);
-        return None;
-    };
-    let Some(handle) = create_session(bus, dest, &owner, &mut owner_changes, rx).await else {
-        if !stop.load(Ordering::Acquire) {
-            on_event(GlobalShortcutsEvent::Unavailable);
+
+    fn request_ctx<'a>(&'a self, owner: &'a str) -> RequestContext<'a> {
+        RequestContext {
+            bus: self.bus,
+            dest: self.dest,
+            portal_owner: owner,
+            rx: self.rx,
         }
-        return None;
-    };
-    let signal_stream = match subscribe_portal_signals(bus, &owner).await {
-        Ok(stream) => stream,
-        Err(error) => {
-            tracing::warn!("GlobalShortcuts signal subscription failed: {error}");
-            close_session(bus, dest, &handle).await;
-            on_event(GlobalShortcutsEvent::Unavailable);
-            return None;
+    }
+
+    async fn connect(&self, owner_changes: &mut MessageStream) -> ConnectOutcome {
+        // Resolve the portal owner via Properties.Get first so Registry.Register
+        // targets the exact bus instance that CreateSession will talk to.
+        let Some((owner, version)) = probe_portal(self.bus, self.dest).await else {
+            self.emit_unavailable();
+            return ConnectOutcome::Failed { failed_owner: None };
+        };
+        if !is_sandboxed() {
+            register_host_app(self.bus, &owner).await;
         }
-    };
-    match bind_shortcuts(bus, dest, &owner, &handle, &mut owner_changes, rx).await {
-        Some(BindOutcome::Bound(shortcuts)) => {
-            on_event(GlobalShortcutsEvent::Ready {
-                portal_version: version,
-                shortcuts,
-            });
-        }
-        Some(BindOutcome::Declined) => {
-            on_event(GlobalShortcutsEvent::Declined {
-                portal_version: version,
-            });
-        }
-        Some(BindOutcome::Failed) | None => {
-            close_session(bus, dest, &handle).await;
-            if !stop.load(Ordering::Acquire) {
-                on_event(GlobalShortcutsEvent::Unavailable);
+        let handle = match create_session(&self.request_ctx(&owner), owner_changes).await {
+            SessionCreateOutcome::Created(handle) => handle,
+            SessionCreateOutcome::OwnerReplaced => {
+                self.emit_unavailable();
+                return ConnectOutcome::RetryNow;
             }
-            return None;
+            SessionCreateOutcome::OwnerLost => {
+                self.emit_unavailable();
+                return ConnectOutcome::Failed { failed_owner: None };
+            }
+            SessionCreateOutcome::Failed => {
+                self.emit_unavailable();
+                return ConnectOutcome::Failed {
+                    failed_owner: Some(owner),
+                };
+            }
+            SessionCreateOutcome::Shutdown => return ConnectOutcome::Shutdown,
+        };
+        let (signal_stream, session_closed) =
+            match subscribe_session_streams(self.bus, &owner, &handle).await {
+                Ok(streams) => streams,
+                Err(error) => {
+                    tracing::warn!("GlobalShortcuts signal subscription failed: {error}");
+                    close_session(self.bus, &owner, &handle).await;
+                    self.emit_unavailable();
+                    return ConnectOutcome::Failed {
+                        failed_owner: Some(owner),
+                    };
+                }
+            };
+        let session = PortalSession {
+            owner,
+            version,
+            handle,
+            signal_stream,
+            session_closed,
+        };
+        self.finish_bind(session, owner_changes).await
+    }
+
+    async fn finish_bind(
+        &self,
+        mut session: PortalSession,
+        owner_changes: &mut MessageStream,
+    ) -> ConnectOutcome {
+        let outcome = bind_shortcuts(
+            &self.request_ctx(&session.owner),
+            &session.handle,
+            owner_changes,
+            &mut session.session_closed,
+        )
+        .await;
+        match outcome {
+            BindOutcome::Bound(shortcuts) => {
+                (self.on_event)(GlobalShortcutsEvent::Ready {
+                    portal_version: session.version,
+                    shortcuts,
+                });
+                ConnectOutcome::Ready(Box::new(session))
+            }
+            BindOutcome::Declined => {
+                close_session(self.bus, &session.owner, &session.handle).await;
+                (self.on_event)(GlobalShortcutsEvent::Declined {
+                    portal_version: session.version,
+                });
+                ConnectOutcome::Declined {
+                    owner: session.owner,
+                }
+            }
+            BindOutcome::OwnerReplaced => {
+                self.emit_unavailable();
+                ConnectOutcome::RetryNow
+            }
+            BindOutcome::OwnerLost => {
+                self.emit_unavailable();
+                ConnectOutcome::Failed { failed_owner: None }
+            }
+            BindOutcome::SessionClosed => {
+                self.emit_unavailable();
+                ConnectOutcome::Failed {
+                    failed_owner: Some(session.owner),
+                }
+            }
+            BindOutcome::Failed => {
+                close_session(self.bus, &session.owner, &session.handle).await;
+                self.emit_unavailable();
+                ConnectOutcome::Failed {
+                    failed_owner: Some(session.owner),
+                }
+            }
+            BindOutcome::Shutdown => {
+                close_session(self.bus, &session.owner, &session.handle).await;
+                ConnectOutcome::Shutdown
+            }
         }
     }
-    Some(PortalSession {
-        owner,
-        version,
-        handle,
-        owner_changes,
-        signal_stream,
-    })
+
+    async fn drive_active(
+        &self,
+        mut session: PortalSession,
+        owner_changes: &mut MessageStream,
+    ) -> SessionEnd {
+        while !self.stop.load(Ordering::Acquire) {
+            let ended = match next_active_event(&mut session, owner_changes, self.rx).await {
+                ActiveEvent::Signal(Some(Ok(msg))) => {
+                    handle_portal_signal(&msg, &session.handle, self.on_event);
+                    None
+                }
+                ActiveEvent::SessionClosed(Some(Ok(_))) => {
+                    tracing::debug!(
+                        "GlobalShortcuts session {} closed by portal",
+                        session.handle
+                    );
+                    self.emit_unavailable();
+                    Some(SessionEnd::SessionClosed)
+                }
+                ActiveEvent::Owner(Some(Ok(msg))) => self.handle_owner_change(&msg, &session.owner),
+                ActiveEvent::Signal(Some(Err(error)))
+                | ActiveEvent::SessionClosed(Some(Err(error)))
+                | ActiveEvent::Owner(Some(Err(error))) => {
+                    tracing::debug!("GlobalShortcuts signal stream error: {error}");
+                    None
+                }
+                ActiveEvent::Owner(None) => {
+                    self.emit_unavailable();
+                    Some(SessionEnd::Shutdown)
+                }
+                ActiveEvent::Signal(None)
+                | ActiveEvent::SessionClosed(None)
+                | ActiveEvent::Command(Ok(Command::Shutdown) | Err(_)) => {
+                    close_session(self.bus, &session.owner, &session.handle).await;
+                    Some(SessionEnd::Shutdown)
+                }
+                ActiveEvent::Command(Ok(Command::Configure { parent_window })) => {
+                    run_configure(self.bus, &mut session, &parent_window, self.on_event).await;
+                    None
+                }
+            };
+            if let Some(end) = ended {
+                return end;
+            }
+        }
+        close_session(self.bus, &session.owner, &session.handle).await;
+        SessionEnd::Shutdown
+    }
+
+    fn handle_owner_change(&self, msg: &Message, session_owner: &str) -> Option<SessionEnd> {
+        match owner_transition(msg, self.dest, session_owner) {
+            OwnerTransition::Unrelated => None,
+            OwnerTransition::Lost => {
+                tracing::debug!(
+                    "GlobalShortcuts portal owner {session_owner} lost for {}",
+                    self.dest
+                );
+                self.emit_unavailable();
+                Some(SessionEnd::OwnerLost)
+            }
+            OwnerTransition::Replaced => {
+                tracing::debug!(
+                    "GlobalShortcuts portal owner {session_owner} replaced for {}",
+                    self.dest
+                );
+                self.emit_unavailable();
+                Some(SessionEnd::OwnerReplaced)
+            }
+        }
+    }
+
+    async fn wait_after_declined(
+        &self,
+        owner_changes: &mut MessageStream,
+        declined_owner: &str,
+    ) -> DeclinedEnd {
+        while !self.stop.load(Ordering::Acquire) {
+            match select_either(next_message(owner_changes), self.rx.recv()).await {
+                Either::Left(Some(Ok(msg))) => {
+                    match owner_transition(&msg, self.dest, declined_owner) {
+                        OwnerTransition::Unrelated => {}
+                        OwnerTransition::Lost => {
+                            self.emit_unavailable();
+                            return DeclinedEnd::OwnerLost;
+                        }
+                        OwnerTransition::Replaced => {
+                            self.emit_unavailable();
+                            return DeclinedEnd::OwnerReplaced;
+                        }
+                    }
+                }
+                Either::Left(Some(Err(_))) | Either::Right(Ok(Command::Configure { .. })) => {}
+                Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => {
+                    return DeclinedEnd::Shutdown;
+                }
+            }
+        }
+        DeclinedEnd::Shutdown
+    }
+
+    async fn wait_for_portal_owner(
+        &self,
+        owner_changes: &mut MessageStream,
+        ignore_owner: Option<&str>,
+    ) -> bool {
+        while !self.stop.load(Ordering::Acquire) {
+            match select_either(next_message(owner_changes), self.rx.recv()).await {
+                Either::Left(Some(Ok(msg))) => {
+                    if owner_appeared(&msg, self.dest, ignore_owner) {
+                        return true;
+                    }
+                }
+                Either::Left(Some(Err(_))) | Either::Right(Ok(Command::Configure { .. })) => {}
+                Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => return false,
+            }
+        }
+        false
+    }
+    async fn run_cycle(&self, owner_changes: &mut MessageStream) -> CycleAction {
+        match self.connect(owner_changes).await {
+            ConnectOutcome::Ready(session) => {
+                self.finish_active_session(*session, owner_changes).await
+            }
+            ConnectOutcome::Declined { owner } => {
+                self.finish_declined_session(&owner, owner_changes).await
+            }
+            ConnectOutcome::RetryNow => CycleAction::RetryNow,
+            ConnectOutcome::Failed { failed_owner } => CycleAction::WaitOwner(failed_owner),
+            ConnectOutcome::Shutdown => CycleAction::Shutdown,
+        }
+    }
+
+    async fn finish_active_session(
+        &self,
+        session: PortalSession,
+        owner_changes: &mut MessageStream,
+    ) -> CycleAction {
+        match self.drive_active(session, owner_changes).await {
+            SessionEnd::Shutdown => CycleAction::Shutdown,
+            SessionEnd::OwnerReplaced => CycleAction::RetryNow,
+            SessionEnd::OwnerLost | SessionEnd::SessionClosed => CycleAction::WaitOwner(None),
+        }
+    }
+
+    async fn finish_declined_session(
+        &self,
+        declined_owner: &str,
+        owner_changes: &mut MessageStream,
+    ) -> CycleAction {
+        match self
+            .wait_after_declined(owner_changes, declined_owner)
+            .await
+        {
+            DeclinedEnd::Shutdown => CycleAction::Shutdown,
+            DeclinedEnd::OwnerReplaced => CycleAction::RetryNow,
+            DeclinedEnd::OwnerLost => CycleAction::WaitOwner(None),
+        }
+    }
+}
+
+enum CycleAction {
+    RetryNow,
+    WaitOwner(Option<String>),
+    Shutdown,
 }
 
 async fn run_portal_loop(
@@ -295,491 +533,92 @@ async fn run_portal_loop(
     stop: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
 ) {
-    let Some(mut session) = connect_portal_session(&bus, &dest, &rx, &stop, &on_event).await else {
-        return;
+    let ctx = PortalLoop {
+        bus: &bus,
+        dest: &dest,
+        rx: &rx,
+        stop: &stop,
+        on_event: &on_event,
+    };
+    let mut owner_changes = match subscribe_owner_changes(&bus, &dest).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!("GlobalShortcuts NameOwnerChanged subscription failed: {error}");
+            ctx.emit_unavailable();
+            return;
+        }
     };
 
     while !stop.load(Ordering::Acquire) {
-        let bus_event = select_either(
-            next_message(&mut session.signal_stream),
-            next_message(&mut session.owner_changes),
-        );
-        match select_either(bus_event, rx.recv()).await {
-            Either::Left(Either::Left(Some(Ok(msg)))) => {
-                handle_portal_signal(&msg, &session.handle, &on_event);
-            }
-            Either::Left(Either::Right(Some(Ok(msg)))) => {
-                if owner_lost_in_message(&msg, &dest, &session.owner) {
-                    tracing::debug!(
-                        "GlobalShortcuts portal owner {} lost for {dest}",
-                        session.owner
-                    );
-                    if !stop.load(Ordering::Acquire) {
-                        on_event(GlobalShortcutsEvent::Unavailable);
-                    }
-                    return;
-                }
-            }
-            Either::Left(Either::Left(Some(Err(error))) | Either::Right(Some(Err(error)))) => {
-                tracing::debug!("GlobalShortcuts signal stream error: {error}");
-            }
-            Either::Left(Either::Right(None)) => {
-                tracing::debug!("GlobalShortcuts NameOwnerChanged stream ended for {dest}");
-                if !stop.load(Ordering::Acquire) {
-                    on_event(GlobalShortcutsEvent::Unavailable);
-                }
-                return;
-            }
-            Either::Left(Either::Left(None)) | Either::Right(Ok(Command::Shutdown) | Err(_)) => {
-                break;
-            }
-            Either::Right(Ok(Command::Configure { parent_window })) => {
-                if session.version >= CONFIGURE_MIN_VERSION {
-                    if let Err(error) =
-                        configure_shortcuts(&bus, &dest, &session.handle, &parent_window).await
-                    {
-                        on_event(GlobalShortcutsEvent::ConfigureFailed(error.to_string()));
-                    }
-                } else {
-                    tracing::debug!(
-                        "ConfigureShortcuts skipped: portal version {} < {CONFIGURE_MIN_VERSION}",
-                        session.version
-                    );
-                }
-            }
+        let wait_failed_owner = match ctx.run_cycle(&mut owner_changes).await {
+            CycleAction::RetryNow => continue,
+            CycleAction::Shutdown => return,
+            CycleAction::WaitOwner(owner) => owner,
+        };
+        if !ctx
+            .wait_for_portal_owner(&mut owner_changes, wait_failed_owner.as_deref())
+            .await
+        {
+            return;
         }
     }
-
-    close_session(&bus, &dest, &session.handle).await;
 }
 
-fn is_sandboxed() -> bool {
-    std::path::Path::new("/.flatpak-info").exists() || std::env::var_os("SNAP").is_some()
+enum ActiveEvent {
+    Signal(Option<zbus::Result<Message>>),
+    SessionClosed(Option<zbus::Result<Message>>),
+    Owner(Option<zbus::Result<Message>>),
+    Command(Result<Command, async_channel::RecvError>),
 }
 
-async fn register_host_app(bus: &Connection, dest: &str) {
-    let options: HashMap<&str, Variant<'_>> = HashMap::new();
-    if let Err(error) = bus
-        .call_method(
-            Some(dest),
-            PORTAL_PATH,
-            Some(HOST_REGISTRY_IFACE),
-            "Register",
-            &(crate::ID, &options),
-        )
-        .await
-    {
-        tracing::debug!(
-            app_id = crate::ID,
-            "host portal Registry.Register skipped for {dest}: {error}"
-        );
-    }
-}
-
-async fn probe_portal(bus: &Connection, dest: &str) -> Option<(String, u32)> {
-    // Calling Properties.Get directly lets D-Bus activate an unstarted portal service.
-    let reply = bus
-        .call_method(
-            Some(dest),
-            PORTAL_PATH,
-            Some(PROPERTIES_IFACE),
-            "Get",
-            &(PORTAL_IFACE, "version"),
-        )
-        .await
-        .inspect_err(|error| tracing::debug!("GlobalShortcuts probe failed for {dest}: {error}"))
-        .ok()?;
-    let Some(owner) = reply.header().sender().map(ToString::to_string) else {
-        tracing::warn!("GlobalShortcuts probe reply for {dest} lacked a bus sender");
-        return None;
-    };
-    let raw: OwnedVariant = reply
-        .body()
-        .deserialize()
-        .inspect_err(|error| tracing::warn!("GlobalShortcuts version reply malformed: {error}"))
-        .ok()?;
-    let version = u32::try_from(raw)
-        .inspect_err(|error| tracing::warn!("GlobalShortcuts version is not u32: {error}"))
-        .ok()?;
-    Some((owner, version))
-}
-
-async fn create_session(
-    bus: &Connection,
-    dest: &str,
-    portal_owner: &str,
+async fn next_active_event(
+    session: &mut PortalSession,
     owner_changes: &mut MessageStream,
     rx: &async_channel::Receiver<Command>,
-) -> Option<OwnedObjectPath> {
-    let handle_token = next_token("pulse_req");
-    let session_token = next_token("pulse_sess");
-    let mut responses = subscribe_request_response(bus, portal_owner)
-        .await
-        .inspect_err(|error| tracing::warn!("CreateSession response subscription failed: {error}"))
-        .ok()?;
-
-    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-    options.insert("handle_token", Variant::from(handle_token.as_str()));
-    options.insert(
-        "session_handle_token",
-        Variant::from(session_token.as_str()),
+) -> ActiveEvent {
+    let portal_ev = select_either(
+        next_message(&mut session.signal_stream),
+        next_message(&mut session.session_closed),
     );
-
-    let reply = bus
-        .call_method(
-            Some(dest),
-            PORTAL_PATH,
-            Some(PORTAL_IFACE),
-            "CreateSession",
-            &(&options,),
-        )
-        .await
-        .inspect_err(|error| tracing::warn!("GlobalShortcuts.CreateSession failed: {error}"))
-        .ok()?;
-    let actual_path: OwnedObjectPath = reply
-        .body()
-        .deserialize()
-        .inspect_err(|error| {
-            tracing::warn!("GlobalShortcuts.CreateSession reply malformed: {error}");
-        })
-        .ok()?;
-
-    let (code, results) = wait_request_response(
-        &mut responses,
-        owner_changes,
-        dest,
-        portal_owner,
-        actual_path.as_str(),
-        rx,
-    )
-    .await?;
-    if code != 0 {
-        tracing::warn!("GlobalShortcuts.CreateSession returned response code {code}");
-        return None;
+    let bus_ev = select_either(portal_ev, next_message(owner_changes));
+    match select_either(bus_ev, rx.recv()).await {
+        Either::Left(Either::Left(Either::Left(msg))) => ActiveEvent::Signal(msg),
+        Either::Left(Either::Left(Either::Right(msg))) => ActiveEvent::SessionClosed(msg),
+        Either::Left(Either::Right(msg)) => ActiveEvent::Owner(msg),
+        Either::Right(cmd) => ActiveEvent::Command(cmd),
     }
-    let handle = extract_session_handle(&results);
-    if handle.is_none() {
-        tracing::warn!("GlobalShortcuts.CreateSession response lacked a valid session_handle");
-    }
-    handle
 }
 
-enum BindOutcome {
-    Bound(Vec<BoundShortcut>),
-    Declined,
-    Failed,
-}
-
-async fn bind_shortcuts(
+async fn run_configure(
     bus: &Connection,
-    dest: &str,
-    portal_owner: &str,
-    session_handle: &OwnedObjectPath,
-    owner_changes: &mut MessageStream,
-    rx: &async_channel::Receiver<Command>,
-) -> Option<BindOutcome> {
-    let handle_token = next_token("pulse_bind");
-    let mut responses = subscribe_request_response(bus, portal_owner)
-        .await
-        .inspect_err(|error| tracing::warn!("BindShortcuts response subscription failed: {error}"))
-        .ok()?;
-
-    let descriptions: Vec<(ShortcutAction, String)> = ShortcutAction::ALL
-        .into_iter()
-        .map(|action| (action, action.description()))
-        .collect();
-    // Omit preferred_trigger so Pulse never claims default global chords.
-    let asked: Vec<(&str, HashMap<&str, Variant<'_>>)> = descriptions
-        .iter()
-        .map(|(action, desc)| {
-            let mut props = HashMap::new();
-            props.insert("description", Variant::from(desc.as_str()));
-            (action.id(), props)
-        })
-        .collect();
-    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
-    options.insert("handle_token", Variant::from(handle_token.as_str()));
-
-    let reply = bus
-        .call_method(
-            Some(dest),
-            PORTAL_PATH,
-            Some(PORTAL_IFACE),
-            "BindShortcuts",
-            &(session_handle.as_ref(), &asked, "", &options),
-        )
-        .await
-        .inspect_err(|error| tracing::warn!("GlobalShortcuts.BindShortcuts failed: {error}"))
-        .ok()?;
-    let actual_path: OwnedObjectPath = reply
-        .body()
-        .deserialize()
-        .inspect_err(|error| {
-            tracing::warn!("GlobalShortcuts.BindShortcuts reply malformed: {error}");
-        })
-        .ok()?;
-
-    let (code, results) = wait_request_response(
-        &mut responses,
-        owner_changes,
-        dest,
-        portal_owner,
-        actual_path.as_str(),
-        rx,
-    )
-    .await?;
-    Some(match code {
-        0 => BindOutcome::Bound(extract_shortcuts_from_results(&results)),
-        1 => BindOutcome::Declined,
-        other => {
-            tracing::warn!("GlobalShortcuts.BindShortcuts returned response code {other}");
-            BindOutcome::Failed
-        }
-    })
-}
-
-async fn configure_shortcuts(
-    bus: &Connection,
-    dest: &str,
-    session_handle: &OwnedObjectPath,
+    session: &mut PortalSession,
     parent_window: &str,
-) -> zbus::Result<()> {
-    let options: HashMap<&str, Variant<'_>> = HashMap::new();
-    if let Err(error) = bus
-        .call_method(
-            Some(dest),
-            PORTAL_PATH,
-            Some(PORTAL_IFACE),
-            "ConfigureShortcuts",
-            &(session_handle.as_ref(), parent_window, &options),
-        )
-        .await
-    {
-        tracing::warn!("GlobalShortcuts.ConfigureShortcuts failed: {error}");
-        return Err(error);
-    }
-    Ok(())
-}
-
-async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjectPath) {
-    if let Err(error) = bus
-        .call_method(
-            Some(dest),
-            session_handle.as_str(),
-            Some(SESSION_IFACE),
-            "Close",
-            &(),
-        )
-        .await
-    {
-        tracing::debug!("GlobalShortcuts session Close failed: {error}");
-    }
-}
-
-async fn subscribe_owner_changes(bus: &Connection, dest: &str) -> zbus::Result<MessageStream> {
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender("org.freedesktop.DBus")
-        .interface("org.freedesktop.DBus")
-        .member("NameOwnerChanged")
-        .arg(0, dest)
-        .build()?;
-    MessageStream::for_match_rule(rule, bus, None).await
-}
-
-fn owner_lost_in_message(msg: &Message, dest: &str, expected_owner: &str) -> bool {
-    let Ok((name, old_owner, new_owner)) = msg.body().deserialize::<(String, String, String)>()
-    else {
-        return false;
-    };
-    name == dest && old_owner == expected_owner && new_owner != expected_owner
-}
-
-async fn subscribe_request_response(
-    bus: &Connection,
-    portal_owner: &str,
-) -> zbus::Result<MessageStream> {
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender(portal_owner)
-        .interface(REQUEST_IFACE)
-        .member("Response")
-        .build()?;
-    MessageStream::for_match_rule(rule, bus, None).await
-}
-
-async fn subscribe_portal_signals(
-    bus: &Connection,
-    portal_owner: &str,
-) -> zbus::Result<MessageStream> {
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .sender(portal_owner)
-        .path(PORTAL_PATH)
-        .interface(PORTAL_IFACE)
-        .build()?;
-    MessageStream::for_match_rule(rule, bus, None).await
-}
-
-async fn wait_request_response(
-    responses: &mut MessageStream,
-    owner_changes: &mut MessageStream,
-    dest: &str,
-    portal_owner: &str,
-    request_path: &str,
-    rx: &async_channel::Receiver<Command>,
-) -> Option<(u32, HashMap<String, OwnedVariant>)> {
-    loop {
-        let bus_event = select_either(next_message(responses), next_message(owner_changes));
-        match select_either(bus_event, rx.recv()).await {
-            Either::Left(Either::Left(Some(Ok(msg)))) => {
-                let path_matches = msg
-                    .header()
-                    .path()
-                    .is_some_and(|path| path.as_str() == request_path);
-                if path_matches
-                    && let Ok(parsed) = msg
-                        .body()
-                        .deserialize::<(u32, HashMap<String, OwnedVariant>)>()
-                {
-                    return Some(parsed);
-                }
-            }
-            Either::Left(Either::Right(Some(Ok(msg)))) => {
-                if owner_lost_in_message(&msg, dest, portal_owner) {
-                    return None;
-                }
-            }
-            Either::Left(Either::Left(Some(Err(_))) | Either::Right(Some(Err(_))))
-            | Either::Right(Ok(Command::Configure { .. })) => {}
-            Either::Left(Either::Left(None) | Either::Right(None))
-            | Either::Right(Ok(Command::Shutdown) | Err(_)) => return None,
-        }
-    }
-}
-
-fn handle_portal_signal(
-    msg: &Message,
-    session_handle: &OwnedObjectPath,
     on_event: &Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
 ) {
-    let header = msg.header();
-    let Some(member) = header.member() else {
+    if session.version < CONFIGURE_MIN_VERSION {
+        tracing::debug!(
+            "ConfigureShortcuts skipped: portal version {} < {CONFIGURE_MIN_VERSION}",
+            session.version
+        );
         return;
-    };
-    match member.as_str() {
-        "Activated" => {
-            if let Ok((path, id, _timestamp, _options)) =
-                msg.body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
-                && path == *session_handle
-                && let Some(action) = ShortcutAction::from_id(&id)
-            {
-                on_event(GlobalShortcutsEvent::Activated(action));
-            }
-        }
-        "Deactivated" => {
-            if let Ok((path, id, _timestamp, _options)) =
-                msg.body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
-                && path == *session_handle
-                && let Some(action) = ShortcutAction::from_id(&id)
-            {
-                on_event(GlobalShortcutsEvent::Deactivated(action));
-            }
-        }
-        "ShortcutsChanged" => {
-            if let Ok((path, raw)) = msg
-                .body()
-                .deserialize::<(OwnedObjectPath, PortalShortcutList)>()
-                && path == *session_handle
-            {
-                on_event(GlobalShortcutsEvent::ShortcutsChanged(
-                    parse_bound_shortcuts(raw),
-                ));
-            }
-        }
-        _ => {}
     }
-}
-
-fn next_token(prefix: &str) -> String {
-    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{}_{}", std::process::id(), seq)
-}
-
-fn extract_session_handle(results: &HashMap<String, OwnedVariant>) -> Option<OwnedObjectPath> {
-    let raw = results.get("session_handle")?.try_clone().ok()?;
-    if let Ok(path) = OwnedObjectPath::try_from(raw.try_clone().ok()?) {
-        return Some(path);
+    let mut queued = VecDeque::new();
+    let result = meridian_loop::bus::draining(
+        configure_shortcuts(bus, &session.owner, &session.handle, parent_window),
+        &mut session.signal_stream,
+        |item| {
+            if let Ok(msg) = item {
+                push_bounded(&mut queued, msg);
+            }
+        },
+    )
+    .await;
+    for msg in queued {
+        handle_portal_signal(&msg, &session.handle, on_event);
     }
-    let text = String::try_from(raw).ok()?;
-    OwnedObjectPath::try_from(text).ok()
-}
-
-fn extract_shortcuts_from_results(results: &HashMap<String, OwnedVariant>) -> Vec<BoundShortcut> {
-    let Some(raw) = results.get("shortcuts").and_then(|v| v.try_clone().ok()) else {
-        return Vec::new();
-    };
-    PortalShortcutList::try_from(raw)
-        .map(parse_bound_shortcuts)
-        .unwrap_or_default()
-}
-
-fn parse_bound_shortcuts(raw: PortalShortcutList) -> Vec<BoundShortcut> {
-    let mut out = Vec::new();
-    for (id, details) in raw {
-        let Some(action) = ShortcutAction::from_id(&id) else {
-            continue;
-        };
-        let description = details
-            .get("description")
-            .and_then(value_as_string)
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| action.description());
-        let trigger_description = details
-            .get("trigger_description")
-            .and_then(value_as_string)
-            .unwrap_or_default();
-        out.push(BoundShortcut {
-            action,
-            description,
-            trigger_description,
-        });
+    if let Err(error) = result {
+        on_event(GlobalShortcutsEvent::ConfigureFailed(error.to_string()));
     }
-    out
-}
-
-fn value_as_string(value: &OwnedVariant) -> Option<String> {
-    let cloned = value.try_clone().ok()?;
-    String::try_from(cloned).ok()
-}
-
-async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message>> {
-    std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
-}
-
-enum Either<A, B> {
-    Left(A),
-    Right(B),
-}
-
-async fn select_either<A, B>(
-    left: impl Future<Output = A>,
-    right: impl Future<Output = B>,
-) -> Either<A, B> {
-    let mut left = std::pin::pin!(left);
-    let mut right = std::pin::pin!(right);
-    std::future::poll_fn(|cx| {
-        if let Poll::Ready(value) = left.as_mut().poll(cx) {
-            return Poll::Ready(Either::Left(value));
-        }
-        if let Poll::Ready(value) = right.as_mut().poll(cx) {
-            return Poll::Ready(Either::Right(value));
-        }
-        Poll::Pending
-    })
-    .await
 }
 
 #[cfg(test)]

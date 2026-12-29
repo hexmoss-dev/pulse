@@ -832,3 +832,49 @@ fn audio_graph_uses_compact_spectrum_and_waveform_heights() {
     );
     assert_eq!(driver.with(|p| p.last_position), Duration::from_secs(2));
 }
+
+#[test]
+fn preferences_displays_global_shortcut_bindings_and_updates_on_change() {
+    use crate::global_shortcuts::{BoundShortcut, ShortcutAction};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = new_driver(dir.path());
+    driver.press("Window Menu");
+    driver.press("Preferences");
+
+    let initial: Vec<BoundShortcut> = ShortcutAction::ALL
+        .into_iter()
+        .map(|action| BoundShortcut {
+            action,
+            description: action.description(),
+            trigger_description: String::new(),
+        })
+        .collect();
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
+        portal_version: 2,
+        shortcuts: initial,
+    }));
+    assert!(driver.shows("Previous Track"), "{:?}", driver.texts());
+    assert!(driver.shows("Play / Restart"), "{:?}", driver.texts());
+    assert!(driver.shows("Pause / Unpause"), "{:?}", driver.texts());
+    assert!(driver.shows("Stop"), "{:?}", driver.texts());
+    assert!(driver.shows("Next Track"), "{:?}", driver.texts());
+    assert!(driver.shows("Not Set"), "{:?}", driver.texts());
+
+    driver.send(Message::GlobalShortcuts(
+        GlobalShortcutsEvent::ShortcutsChanged(vec![
+            BoundShortcut {
+                action: ShortcutAction::Play,
+                description: ShortcutAction::Play.description(),
+                trigger_description: "Ctrl+Alt+P".to_owned(),
+            },
+            BoundShortcut {
+                action: ShortcutAction::Pause,
+                description: ShortcutAction::Pause.description(),
+                trigger_description: "Ctrl+Alt+Space".to_owned(),
+            },
+        ]),
+    ));
+    assert!(driver.shows("Ctrl+Alt+P"), "{:?}", driver.texts());
+    assert!(driver.shows("Ctrl+Alt+Space"), "{:?}", driver.texts());
+}

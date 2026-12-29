@@ -79,6 +79,9 @@ global-shortcuts-ready = Control playback with keys that work in every app.
 global-shortcuts-fixed = Keys for playback are set in system settings.
 global-shortcuts-declined = Keys for playback were declined.
 global-shortcuts-unavailable = Global shortcuts are not available on this system.
+global-shortcuts-not-set = Not Set
+global-shortcut-play = Play / Restart
+global-shortcut-pause = Pause / Unpause
 
 shortcut-section-playback = Playback
 shortcut-section-playlist = Playlist
