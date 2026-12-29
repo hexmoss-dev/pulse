@@ -60,7 +60,7 @@ Preferences (`Ctrl+,`) sets:
 
 - Default Action: whether files opened from other apps or dropped on a window replace the playlist or are added to it.
 - Keep in Background: open files from other apps without bringing the window forward.
-- Global Shortcuts: Pulse offers Play, Pause, Stop, Previous Track, Next Track, and Stop After Current Track as global shortcuts with no keys set, so they never take keys from other apps. Configure Global Shortcuts opens the system's dialog to choose keys where the desktop supports it; elsewhere the keys are set in system settings.
+- Global Shortcuts: Pulse registers six global shortcut actions with no keys bound by default so they never collide with other applications. Previous Track jumps to the previous track. Play / Restart resumes when paused, restarts the current track from 0:00 when already playing, and starts playback from 0:00 of the current or first track when stopped. Pause / Unpause pauses when playing and resumes when paused. Stop stops playback and resets the track position to 0:00. Next Track advances to the next track. Stop After Current Track arms or clears stopping at the end of the current track. Preferences shows the current bindings when the desktop portal is active, and Configure Global Shortcuts opens the system configuration dialog where the portal supports it.
 
 The first two are saved in `$XDG_CONFIG_HOME/org.hexmoss.Pulse/config.toml` (defaults to `~/.config/org.hexmoss.Pulse/config.toml`), which Pulse follows while it runs:
 

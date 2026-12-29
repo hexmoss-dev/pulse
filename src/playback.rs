@@ -560,11 +560,20 @@ impl Pulse {
 
     fn apply_shortcut_action(&mut self, action: ShortcutAction) -> bool {
         match action {
-            ShortcutAction::Play => self.apply(Message::Play),
-            ShortcutAction::Pause => self.apply(Message::Pause),
-            ShortcutAction::Stop => self.apply(Message::Stop),
-            ShortcutAction::Previous => self.apply(Message::Previous),
-            ShortcutAction::Next => self.apply(Message::Next),
+            ShortcutAction::Play => self.play_or_restart(),
+            ShortcutAction::Pause => self.toggle_pause(),
+            ShortcutAction::Stop => {
+                self.stop_playback();
+                true
+            }
+            ShortcutAction::Previous => self.jump_previous(),
+            ShortcutAction::Next => {
+                if self.queue.is_empty() {
+                    return false;
+                }
+                self.go_next(false);
+                true
+            }
             ShortcutAction::StopAfterCurrent => self.apply(Message::ToggleStopAfterCurrent),
         }
     }
@@ -631,18 +640,66 @@ impl Pulse {
         self.sync_mpris();
     }
 
+    pub(crate) fn play_or_restart(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        let selected_first = self.queue.current().is_none()
+            && self
+                .queue
+                .ids()
+                .first()
+                .copied()
+                .is_some_and(|first_id| self.queue.select_id(first_id));
+        if selected_first || self.status == PlaybackStatus::Stopped {
+            self.load_current(Duration::ZERO, true);
+            return true;
+        }
+        match self.status {
+            PlaybackStatus::Playing => {
+                self.scrubbing = None;
+                self.seek_to(Duration::ZERO);
+            }
+            PlaybackStatus::Paused => self.set_playing(true),
+            PlaybackStatus::Stopped => unreachable!("handled above"),
+        }
+        true
+    }
+
+    pub(crate) fn toggle_pause(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        match self.status {
+            PlaybackStatus::Playing => {
+                self.set_playing(false);
+                true
+            }
+            PlaybackStatus::Paused => {
+                self.set_playing(true);
+                true
+            }
+            PlaybackStatus::Stopped => false,
+        }
+    }
+
+    pub(crate) fn jump_previous(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        if self.queue.step_previous().is_some() {
+            self.load_current(Duration::ZERO, true);
+        } else if self.queue.current().is_some() {
+            self.seek_to(Duration::ZERO);
+        }
+        true
+    }
+
     pub(crate) fn go_next(&mut self, auto_advance: bool) {
         if self.queue.advance_next(auto_advance).is_some() {
             self.load_current(Duration::ZERO, true);
         } else {
-            self.stop_after_current = false;
-            self.status = PlaybackStatus::Stopped;
-            self.last_position = Duration::ZERO;
-            self.displayed_second = 0;
-            self.engine.pause();
-            self.update_spectrum_driver();
-            self.sync_mpris();
-            self.persist_state();
+            self.stop_playback();
         }
     }
 

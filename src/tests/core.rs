@@ -618,3 +618,314 @@ fn configure_shortcuts_failure_shows_error_toast() {
         driver.texts()
     );
 }
+
+#[test]
+fn global_shortcut_play_handles_playing_paused_stopped_and_empty_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01-a.wav", 6);
+    let b = write_wav(dir.path(), "02-b.wav", 6);
+
+    let mut driver = new_driver(dir.path());
+
+    // Empty queue stays stopped.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+
+    driver.send(Message::OpenPaths {
+        paths: vec![a, b],
+        replace: true,
+    });
+    driver.run_until("tracks queued and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 2 && p.current_waveform_bins().is_some())
+    });
+
+    // Playing at 0:03 -> Play restarts current track from 0:00 while remaining Playing.
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        std::time::Duration::from_secs(3)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        std::time::Duration::ZERO,
+        "Play while playing must restart current track from 0:00"
+    );
+    assert_eq!(
+        driver.with(|p| p.engine.position()),
+        std::time::Duration::ZERO
+    );
+    assert_eq!(driver.with(|p| p.displayed_second), 0);
+    assert_eq!(driver.with(|p| p.mpris.position_us()), 0);
+
+    // Paused at 0:03 -> Play resumes playback without resetting position.
+    driver.send(Message::Scrub(0.5, false));
+    driver.send(Message::Pause);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        std::time::Duration::from_secs(3)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        std::time::Duration::from_secs(3),
+        "Play while paused must resume from paused position"
+    );
+
+    // Stopped (even after scrubbing to 0:03) -> Play starts current track from 0:00.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    driver.send(Message::Stop);
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        std::time::Duration::from_secs(3)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        std::time::Duration::ZERO,
+        "Play while stopped must start from 0:00"
+    );
+    assert_eq!(
+        driver.with(|p| p.engine.position()),
+        std::time::Duration::ZERO
+    );
+}
+
+#[test]
+fn global_shortcut_pause_toggles_playing_and_paused_without_starting_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01-a.wav", 6);
+
+    let mut driver = new_driver(dir.path());
+
+    // Empty queue stays stopped.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Pause,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+
+    driver.send(Message::OpenPaths {
+        paths: vec![a],
+        replace: true,
+    });
+    driver.run_until("track queued and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 1 && p.current_waveform_bins().is_some())
+    });
+
+    // Playing at 0:03 -> Pause pauses at 0:03.
+    driver.send(Message::Scrub(0.5, false));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Pause,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        std::time::Duration::from_secs(3)
+    );
+
+    // Paused at 0:03 -> Pause resumes playing at 0:03.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Pause,
+    )));
+    assert_eq!(
+        driver.with(|p| p.status),
+        PlaybackStatus::Playing,
+        "Pause while paused must unpause and resume playback"
+    );
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        std::time::Duration::from_secs(3)
+    );
+
+    // Stopped -> Pause stays stopped at 0:00.
+    driver.send(Message::Stop);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Pause,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+}
+
+#[test]
+fn stop_shortcut_and_in_app_stop_reset_position_to_zero_in_every_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01-a.wav", 6);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a],
+        replace: true,
+    });
+    driver.run_until("track queued and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 1 && p.current_waveform_bins().is_some())
+    });
+
+    // Global shortcut Stop while playing at 0:03 resets to 0:00 and disarms stop-after-current.
+    driver.send(Message::Scrub(0.5, false));
+    driver.send(Message::ToggleStopAfterCurrent);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Stop,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert!(!driver.with(|p| p.stop_after_current));
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+    assert_eq!(
+        driver.with(|p| p.engine.position()),
+        std::time::Duration::ZERO
+    );
+    assert_eq!(driver.with(|p| p.displayed_second), 0);
+    assert_eq!(driver.with(|p| p.mpris.position_us()), 0);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+
+    // In-app Stop while paused at 0:03 resets to 0:00.
+    driver.send(Message::Play);
+    driver.send(Message::Scrub(0.5, false));
+    driver.send(Message::Pause);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    driver.send(Message::Stop);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+    assert_eq!(
+        driver.with(|p| p.engine.position()),
+        std::time::Duration::ZERO
+    );
+    assert_eq!(driver.with(|p| p.displayed_second), 0);
+    assert_eq!(driver.with(|p| p.mpris.position_us()), 0);
+
+    // Stop while stopped after scrubbing resets position to 0:00.
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        std::time::Duration::from_secs(3)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Stop,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+    assert_eq!(
+        driver.with(|p| p.engine.position()),
+        std::time::Duration::ZERO
+    );
+}
+
+#[test]
+fn global_shortcut_previous_and_next_step_tracks_across_all_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01-a.wav", 8);
+    let b = write_wav(dir.path(), "02-b.wav", 8);
+    let c = write_wav(dir.path(), "03-c.wav", 8);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a, b, c],
+        replace: true,
+    });
+    driver.run_until("tracks queued and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 3 && p.current_waveform_bins().is_some())
+    });
+
+    // Next while playing -> track 1 playing at 0:00.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+
+    // Previous while playing past 3s (0:04) -> jumps straight to track 0 at 0:00.
+    driver.run_until("track 1 waveform ready", |d| {
+        d.with(|p| p.current_waveform_bins().is_some())
+    });
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        std::time::Duration::from_secs(4)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Previous,
+    )));
+    assert_eq!(
+        driver.with(|p| p.queue.current_index()),
+        Some(0),
+        "Previous Track global shortcut must jump to previous track even past 3s"
+    );
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+
+    // Next while paused -> advances to track 1 playing at 0:00.
+    driver.send(Message::Pause);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+
+    // Previous while paused past 3s -> jumps to track 0 playing at 0:00.
+    driver.send(Message::Scrub(0.5, false));
+    driver.send(Message::Pause);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Previous,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+
+    // Next while stopped -> advances to track 1 playing at 0:00.
+    driver.send(Message::Stop);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+
+    // Previous while stopped -> jumps to track 0 playing at 0:00.
+    driver.send(Message::Stop);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Previous,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+
+    // Next past the last track (Repeat Off) stops cleanly with engine position reset to 0:00.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(2));
+    driver.run_until("track 2 waveform ready", |d| {
+        d.with(|p| p.current_waveform_bins().is_some())
+    });
+    driver.send(Message::Scrub(0.5, false));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Next,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+    assert_eq!(
+        driver.with(|p| p.engine.position()),
+        std::time::Duration::ZERO,
+        "end-of-queue stop must reset engine position to 0:00"
+    );
+}

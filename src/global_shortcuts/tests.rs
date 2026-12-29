@@ -13,7 +13,7 @@ use zbus::{
     message::Header, object_server::SignalEmitter,
 };
 
-use super::*;
+use super::{protocol::*, *};
 
 const MOCK_DEST: &str = "org.hexmoss.Pulse.TestPortal";
 const ACTIVATABLE_DEST: &str = "org.hexmoss.Pulse.ActivatablePortal";
@@ -446,21 +446,31 @@ fn assert_empty_default_triggers(recorded: &Arc<Mutex<RecordedCalls>>) -> String
     assert_eq!(
         ids,
         [
+            "previous",
             "play",
             "pause",
             "stop",
-            "previous",
             "next",
             "stop-after-current"
         ]
     );
+    let descriptions: Vec<String> = guard
+        .bound_shortcuts
+        .iter()
+        .map(|(_, props)| option_str(props, "description").unwrap_or_default())
+        .collect();
+    assert_eq!(
+        descriptions,
+        [
+            "Previous Track",
+            "Play / Restart",
+            "Pause / Unpause",
+            "Stop",
+            "Next Track",
+            "Stop After Current Track",
+        ]
+    );
     for (id, props) in &guard.bound_shortcuts {
-        assert!(
-            !option_str(props, "description")
-                .unwrap_or_default()
-                .is_empty(),
-            "missing description for {id}"
-        );
         assert!(
             !props.contains_key("preferred_trigger"),
             "shortcut {id} must not pre-bind a preferred_trigger"
@@ -1015,4 +1025,600 @@ fn create_session_error_emits_unavailable() {
             .expect("Unavailable on CreateSession error"),
         GlobalShortcutsEvent::Unavailable
     );
+}
+
+#[test]
+fn portal_restart_re_registers_host_app_and_reconnects() {
+    let daemon = PrivateBus::start();
+    let recorded1 = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let (server_bus1, client_bus) = start_registry_mock_portal(&daemon, &recorded1, false, true);
+
+    let service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    assert!(matches!(
+        rx.recv_timeout(WAIT).expect("initial Ready"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+
+    // Closing the first portal emits Unavailable.
+    zbus::block_on(server_bus1.close()).expect("close first mock portal");
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("Unavailable on portal exit"),
+        GlobalShortcutsEvent::Unavailable
+    );
+
+    // Starting a new portal on the same name triggers re-registration and reconnect.
+    let recorded2 = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (server_bus2, _extra) = start_registry_mock_portal(&daemon, &recorded2, false, true);
+    assert!(matches!(
+        rx.recv_timeout(WAIT).expect("Ready after portal restart"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+    let guard2 = recorded2.lock().expect("recorded2 lock");
+    assert_eq!(guard2.registered_app_id.as_deref(), Some(crate::ID));
+    let session_path2 = guard2
+        .session_path
+        .clone()
+        .expect("reconnected session path");
+    drop(guard2);
+
+    zbus::block_on(async {
+        let iface = server_bus2
+            .object_server()
+            .interface::<_, MockPortal>(PORTAL_PATH)
+            .await
+            .expect("second mock portal interface");
+        let sess = ObjectPath::try_from(session_path2.as_str()).unwrap();
+        MockPortal::activated(iface.signal_emitter(), sess, "pause", 99, HashMap::new())
+            .await
+            .expect("emit Activated from restarted portal");
+    });
+    assert_eq!(
+        rx.recv_timeout(WAIT)
+            .expect("Activated from restarted portal"),
+        GlobalShortcutsEvent::Activated(ShortcutAction::Pause)
+    );
+    drop(service);
+}
+
+#[test]
+fn late_starting_portal_connects_when_name_appears() {
+    let daemon = PrivateBus::start();
+    let (tx, rx) = mpsc::channel();
+    let client_bus = zbus::block_on(daemon.connect());
+
+    let service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("initial Unavailable"),
+        GlobalShortcutsEvent::Unavailable
+    );
+
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (_server_bus, _extra) = start_mock_portal(&daemon, 2, &recorded);
+    assert!(matches!(
+        rx.recv_timeout(WAIT).expect("Ready once portal starts"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+    drop(service);
+}
+
+#[test]
+fn session_closed_signal_emits_unavailable() {
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let (server_bus, client_bus) = start_mock_portal(&daemon, 2, &recorded);
+
+    let service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    assert!(matches!(
+        rx.recv_timeout(WAIT).expect("initial Ready"),
+        GlobalShortcutsEvent::Ready { .. }
+    ));
+    let session_path = recorded
+        .lock()
+        .unwrap()
+        .session_path
+        .clone()
+        .expect("session path");
+    zbus::block_on(async {
+        let details: HashMap<&str, Variant<'_>> = HashMap::new();
+        server_bus
+            .emit_signal(
+                None::<&str>,
+                session_path.as_str(),
+                SESSION_IFACE,
+                "Closed",
+                &(details,),
+            )
+            .await
+            .expect("emit Session.Closed");
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(800))
+            .expect("Unavailable after Session.Closed"),
+        GlobalShortcutsEvent::Unavailable
+    );
+    drop(service);
+}
+
+#[test]
+fn declined_bind_closes_portal_session() {
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let (_server_bus, client_bus) = zbus::block_on(async {
+        let server_bus = daemon.connect().await;
+        server_bus
+            .object_server()
+            .at(
+                PORTAL_PATH,
+                MockPortal {
+                    version: 2,
+                    bind_response_code: 1,
+                    hold_create_response: false,
+                    custom_request_path: None,
+                    configure_fails: false,
+                    require_registered_app_id: false,
+                    bus: server_bus.clone(),
+                    recorded: Arc::clone(&recorded),
+                },
+            )
+            .await
+            .expect("registers declining mock portal");
+        server_bus
+            .request_name(MOCK_DEST)
+            .await
+            .expect("claims mock portal name");
+        let client_bus = daemon.connect().await;
+        (server_bus, client_bus)
+    });
+
+    let service = GlobalShortcutsService::start_on_connection(
+        client_bus,
+        MOCK_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("Declined event"),
+        GlobalShortcutsEvent::Declined { portal_version: 2 }
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !recorded.lock().unwrap().session_closed && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        recorded.lock().unwrap().session_closed,
+        "declined BindShortcuts must close its unusable portal session"
+    );
+    drop(service);
+}
+
+#[derive(Default)]
+struct ImplRecorded {
+    app_id: Option<String>,
+    session_path: Option<String>,
+    bound_shortcuts: Vec<(String, HashMap<String, OwnedVariant>)>,
+    configure_calls: Vec<(String, String)>,
+}
+
+struct MockImplPortal {
+    recorded: Arc<Mutex<ImplRecorded>>,
+}
+
+#[zbus::interface(name = "org.freedesktop.impl.portal.GlobalShortcuts")]
+impl MockImplPortal {
+    #[zbus(property, name = "version")]
+    #[expect(clippy::unused_self, reason = "zbus::interface requires &self")]
+    fn version(&self) -> u32 {
+        2
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "zbus::interface deserializes D-Bus arguments by value"
+    )]
+    fn create_session(
+        &self,
+        handle: ObjectPath<'_>,
+        session_handle: ObjectPath<'_>,
+        app_id: String,
+        options: HashMap<String, OwnedVariant>,
+    ) -> (u32, HashMap<String, Variant<'static>>) {
+        let _ = (handle, options);
+        let mut guard = self.recorded.lock().unwrap();
+        guard.app_id = Some(app_id);
+        guard.session_path = Some(session_handle.to_string());
+        (0, HashMap::new())
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "zbus::interface deserializes D-Bus arguments by value"
+    )]
+    fn bind_shortcuts(
+        &self,
+        handle: ObjectPath<'_>,
+        session_handle: ObjectPath<'_>,
+        shortcuts: Vec<(String, HashMap<String, OwnedVariant>)>,
+        parent_window: String,
+        options: HashMap<String, OwnedVariant>,
+    ) -> (u32, HashMap<String, Variant<'static>>) {
+        let _ = (handle, session_handle, parent_window, options);
+        self.recorded.lock().unwrap().bound_shortcuts = shortcuts
+            .iter()
+            .map(|(id, map)| {
+                let cloned: HashMap<String, OwnedVariant> = map
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.try_clone().ok()?)))
+                    .collect();
+                (id.clone(), cloned)
+            })
+            .collect();
+        let described: Vec<(String, HashMap<String, Variant<'static>>)> = shortcuts
+            .iter()
+            .map(|(id, map)| {
+                let desc = option_str(map, "description").unwrap_or_default();
+                let mut out = HashMap::new();
+                out.insert("description".to_owned(), Variant::from(desc));
+                out.insert(
+                    "trigger_description".to_owned(),
+                    Variant::from(String::new()),
+                );
+                (id.clone(), out)
+            })
+            .collect();
+        let mut results: HashMap<String, Variant<'static>> = HashMap::new();
+        results.insert("shortcuts".to_owned(), Variant::from(described));
+        (0, results)
+    }
+
+    #[expect(clippy::unused_self, reason = "zbus::interface requires &self")]
+    fn list_shortcuts(
+        &self,
+        handle: ObjectPath<'_>,
+        session_handle: ObjectPath<'_>,
+    ) -> (u32, HashMap<String, Variant<'static>>) {
+        let _ = (handle, session_handle);
+        let empty: Vec<(String, HashMap<String, Variant<'static>>)> = Vec::new();
+        let mut results: HashMap<String, Variant<'static>> = HashMap::new();
+        results.insert("shortcuts".to_owned(), Variant::from(empty));
+        (0, results)
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "zbus::interface deserializes D-Bus arguments by value"
+    )]
+    fn configure_shortcuts(
+        &self,
+        session_handle: ObjectPath<'_>,
+        parent_window: String,
+        options: HashMap<String, OwnedVariant>,
+    ) {
+        let _ = options;
+        self.recorded
+            .lock()
+            .unwrap()
+            .configure_calls
+            .push((session_handle.to_string(), parent_window));
+    }
+
+    #[zbus(signal)]
+    async fn activated(
+        emitter: &SignalEmitter<'_>,
+        session_handle: ObjectPath<'_>,
+        shortcut_id: &str,
+        timestamp: u64,
+        options: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn deactivated(
+        emitter: &SignalEmitter<'_>,
+        session_handle: ObjectPath<'_>,
+        shortcut_id: &str,
+        timestamp: u64,
+        options: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn shortcuts_changed(
+        emitter: &SignalEmitter<'_>,
+        session_handle: ObjectPath<'_>,
+        shortcuts: Vec<(String, HashMap<String, Variant<'_>>)>,
+    ) -> zbus::Result<()>;
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct RealXdpHarness {
+    _tmp: TempDir,
+    _daemon: PrivateBus,
+    _xdp: ChildGuard,
+    backend_bus: Connection,
+    client_bus: Connection,
+    recorded: Arc<Mutex<ImplRecorded>>,
+}
+
+fn start_real_xdg_desktop_portal() -> Option<RealXdpHarness> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const XDP_BIN: &str = "/usr/libexec/xdg-desktop-portal";
+    const BACKEND_NAME: &str = "org.hexmoss.Pulse.TestImplPortal";
+    if !std::path::Path::new(XDP_BIN).exists() {
+        return None;
+    }
+
+    let tmp = TempDir::new().expect("tempdir for xdg-desktop-portal");
+    let portals_dir = tmp.path().join("portals");
+    let apps_dir = tmp.path().join("share/applications");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&portals_dir).unwrap();
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    fs::write(
+        portals_dir.join("mock.portal"),
+        format!(
+            "[portal]\nDBusName={BACKEND_NAME}\n\
+             Interfaces=org.freedesktop.impl.portal.GlobalShortcuts;\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        portals_dir.join("pulsetest-portals.conf"),
+        "[preferred]\ndefault=mock\n",
+    )
+    .unwrap();
+    let desktop_src =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/org.hexmoss.Pulse.desktop");
+    fs::copy(desktop_src, apps_dir.join("org.hexmoss.Pulse.desktop")).unwrap();
+    let pulse_bin = bin_dir.join("pulse");
+    fs::write(&pulse_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&pulse_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(ImplRecorded::default()));
+    let (backend_bus, client_bus) = zbus::block_on(async {
+        let backend = daemon.connect().await;
+        backend
+            .object_server()
+            .at(
+                PORTAL_PATH,
+                MockImplPortal {
+                    recorded: Arc::clone(&recorded),
+                },
+            )
+            .await
+            .expect("register impl portal");
+        backend
+            .request_name(BACKEND_NAME)
+            .await
+            .expect("claim impl portal name");
+        let client = daemon.connect().await;
+        (backend, client)
+    });
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let data_dirs = format!(
+        "{}:/usr/local/share:/usr/share",
+        tmp.path().join("share").display()
+    );
+    let xdp = ChildGuard(
+        Command::new(XDP_BIN)
+            .arg("--replace")
+            .env("DBUS_SESSION_BUS_ADDRESS", &daemon.address)
+            .env("XDG_DESKTOP_PORTAL_DIR", &portals_dir)
+            .env("XDG_CURRENT_DESKTOP", "pulsetest")
+            .env("XDG_DATA_DIRS", data_dirs)
+            .env("XDG_RUNTIME_DIR", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .env("PATH", path_env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn xdg-desktop-portal"),
+    );
+
+    // Wait until our configured xdg-desktop-portal owns org.freedesktop.portal.Desktop
+    // so client calls do not trigger dbus-daemon auto-activation with the host env.
+    wait_for_bus_name(&client_bus, PORTAL_DEST, Duration::from_secs(5));
+
+    Some(RealXdpHarness {
+        _tmp: tmp,
+        _daemon: daemon,
+        _xdp: xdp,
+        backend_bus,
+        client_bus,
+        recorded,
+    })
+}
+
+fn wait_for_bus_name(bus: &Connection, name: &str, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let owned = zbus::block_on(async {
+            bus.call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(name,),
+            )
+            .await
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<bool>().ok())
+            .unwrap_or(false)
+        });
+        if owned {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {name} on test bus");
+}
+
+fn emit_real_xdp_signals(backend_bus: &Connection, session_path: &str) {
+    zbus::block_on(async {
+        let iface = backend_bus
+            .object_server()
+            .interface::<_, MockImplPortal>(PORTAL_PATH)
+            .await
+            .expect("impl portal interface");
+        let emitter = iface.signal_emitter();
+        let sess = ObjectPath::try_from(session_path).unwrap();
+        MockImplPortal::activated(emitter, sess.clone(), "play", 100, HashMap::new())
+            .await
+            .expect("emit impl Activated");
+        MockImplPortal::deactivated(emitter, sess.clone(), "play", 101, HashMap::new())
+            .await
+            .expect("emit impl Deactivated");
+        let mut updated = HashMap::new();
+        updated.insert("description".to_owned(), Variant::from("Pause / Unpause"));
+        updated.insert(
+            "trigger_description".to_owned(),
+            Variant::from("Ctrl+Alt+Space"),
+        );
+        MockImplPortal::shortcuts_changed(emitter, sess, vec![("pause".to_owned(), updated)])
+            .await
+            .expect("emit impl ShortcutsChanged");
+    });
+}
+
+#[test]
+fn real_xdg_desktop_portal_binds_activates_and_configures() {
+    let Some(harness) = start_real_xdg_desktop_portal() else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let service = GlobalShortcutsService::start_on_connection(
+        harness.client_bus.clone(),
+        PORTAL_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    let ready = rx
+        .recv_timeout(WAIT)
+        .expect("Ready from real xdg-desktop-portal");
+    let GlobalShortcutsEvent::Ready {
+        portal_version,
+        shortcuts,
+    } = ready
+    else {
+        panic!("expected Ready from real xdg-desktop-portal, got {ready:?}");
+    };
+    assert_eq!(portal_version, 2);
+    assert_eq!(shortcuts.len(), 6);
+    assert!(
+        shortcuts
+            .iter()
+            .all(|shortcut| shortcut.trigger_description.is_empty()),
+        "default shortcut triggers must be empty: {shortcuts:?}"
+    );
+
+    let session_path = {
+        let guard = harness.recorded.lock().unwrap();
+        assert_eq!(guard.app_id.as_deref(), Some(crate::ID));
+        let ids: Vec<&str> = guard
+            .bound_shortcuts
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "previous",
+                "play",
+                "pause",
+                "stop",
+                "next",
+                "stop-after-current"
+            ]
+        );
+        for (id, props) in &guard.bound_shortcuts {
+            assert!(
+                !props.contains_key("preferred_trigger"),
+                "shortcut {id} must not set preferred_trigger"
+            );
+        }
+        guard.session_path.clone().expect("impl session path")
+    };
+
+    emit_real_xdp_signals(&harness.backend_bus, &session_path);
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("Activated via xdp"),
+        GlobalShortcutsEvent::Activated(ShortcutAction::Play)
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("Deactivated via xdp"),
+        GlobalShortcutsEvent::Deactivated(ShortcutAction::Play)
+    );
+    assert_eq!(
+        rx.recv_timeout(WAIT).expect("ShortcutsChanged via xdp"),
+        GlobalShortcutsEvent::ShortcutsChanged(vec![BoundShortcut {
+            action: ShortcutAction::Pause,
+            description: "Pause / Unpause".to_owned(),
+            trigger_description: "Ctrl+Alt+Space".to_owned(),
+        }])
+    );
+
+    service.configure("wayland:xdp-handle".to_owned());
+    let deadline = std::time::Instant::now() + WAIT;
+    while harness.recorded.lock().unwrap().configure_calls.is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        harness.recorded.lock().unwrap().configure_calls,
+        vec![(session_path, "wayland:xdp-handle".to_owned())]
+    );
+    drop(service);
 }
