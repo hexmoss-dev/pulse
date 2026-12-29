@@ -1,5 +1,6 @@
 mod core;
 mod input;
+mod menu_bar;
 mod playlist;
 mod standalone;
 mod windows;
