@@ -42,7 +42,6 @@ impl PrivateBus {
 
     async fn connect(&self) -> Connection {
         Builder::address(self.address.as_str())
-            .expect("valid bus address")
             .build()
             .await
             .expect("connects to private bus")

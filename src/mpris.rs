@@ -12,11 +12,7 @@ use std::{
     time::Duration,
 };
 
-use zbus::{
-    fdo,
-    object_server::SignalEmitter,
-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
-};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant, fdo, object_server::SignalEmitter};
 
 use crate::queue::RepeatMode;
 
@@ -127,7 +123,7 @@ impl MprisState {
         f64::from(self.effective_volume.clamp(0.0, 1.0))
     }
 
-    fn build_metadata(&self) -> HashMap<String, OwnedValue> {
+    fn build_metadata(&self) -> HashMap<String, OwnedVariant> {
         let mut map = HashMap::new();
         map.insert("mpris:trackid".to_owned(), owned_value(self.object_path()));
         if !self.has_track() {
@@ -470,7 +466,7 @@ impl PlayerIface {
     }
 
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         self.shared.snapshot().build_metadata()
     }
 
@@ -703,7 +699,7 @@ fn duration_to_us(duration: Duration) -> i64 {
     i64::try_from(duration.as_micros()).unwrap_or(i64::MAX)
 }
 
-fn owned_value<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
+fn owned_value<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
     meridian_loop::bus::owned(value)
 }
 

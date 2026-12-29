@@ -9,11 +9,8 @@ use std::{
 
 use tempfile::TempDir;
 use zbus::{
-    Connection,
-    connection::Builder,
-    message::Header,
-    object_server::SignalEmitter,
-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value},
+    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant, connection::Builder,
+    message::Header, object_server::SignalEmitter,
 };
 
 use super::*;
@@ -112,7 +109,6 @@ impl PrivateBus {
 
     async fn connect(&self) -> Connection {
         Builder::address(self.address.as_str())
-            .expect("valid bus address")
             .build()
             .await
             .expect("connects to private bus")
@@ -141,7 +137,7 @@ struct RecordedCalls {
     registered_app_id: Option<String>,
     registered_before_portal_call: bool,
     portal_method_called: bool,
-    bound_shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
+    bound_shortcuts: Vec<(String, HashMap<String, OwnedVariant>)>,
     configure_calls: Vec<(String, String)>,
     session_closed: bool,
     session_path: Option<String>,
@@ -161,7 +157,7 @@ impl MockRegistry {
     fn register(
         &self,
         app_id: String,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         let _ = options;
         let mut guard = self.recorded.lock().expect("recorded calls lock");
@@ -195,7 +191,7 @@ impl MockPortal {
     async fn create_session(
         &self,
         #[zbus(header)] header: Header<'_>,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<OwnedObjectPath> {
         {
             let mut guard = self.recorded.lock().expect("recorded calls lock");
@@ -227,8 +223,8 @@ impl MockPortal {
             .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
 
         if self.custom_request_path.is_some() {
-            let mut results: HashMap<String, Value<'_>> = HashMap::new();
-            results.insert("session_handle".to_owned(), Value::from(sess_path));
+            let mut results: HashMap<String, Variant<'_>> = HashMap::new();
+            results.insert("session_handle".to_owned(), Variant::from(sess_path));
             let _ = self
                 .bus
                 .emit_signal(
@@ -243,25 +239,20 @@ impl MockPortal {
             let bus = self.bus.clone();
             let req_for_signal = req_path.clone();
             let sess_for_signal = sess_path.clone();
-            self.bus
-                .executor()
-                .spawn(
-                    async move {
-                        let mut results: HashMap<String, Value<'_>> = HashMap::new();
-                        results.insert("session_handle".to_owned(), Value::from(sess_for_signal));
-                        let _ = bus
-                            .emit_signal(
-                                None::<&str>,
-                                req_for_signal.as_str(),
-                                REQUEST_IFACE,
-                                "Response",
-                                &(0_u32, results),
-                            )
-                            .await;
-                    },
-                    "mock-create-session-response",
-                )
-                .detach();
+            meridian_loop::bus::spawn(async move {
+                let mut results: HashMap<String, Variant<'_>> = HashMap::new();
+                results.insert("session_handle".to_owned(), Variant::from(sess_for_signal));
+                let _ = bus
+                    .emit_signal(
+                        None::<&str>,
+                        req_for_signal.as_str(),
+                        REQUEST_IFACE,
+                        "Response",
+                        &(0_u32, results),
+                    )
+                    .await;
+            })
+            .detach();
         }
 
         OwnedObjectPath::try_from(req_path).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
@@ -275,9 +266,9 @@ impl MockPortal {
         &self,
         #[zbus(header)] header: Header<'_>,
         session_handle: ObjectPath<'_>,
-        shortcuts: Vec<(String, HashMap<String, OwnedValue>)>,
+        shortcuts: Vec<(String, HashMap<String, OwnedVariant>)>,
         parent_window: String,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<OwnedObjectPath> {
         let _ = (session_handle, parent_window);
         let sender = sanitized_sender(&header);
@@ -287,7 +278,7 @@ impl MockPortal {
         self.recorded.lock().unwrap().bound_shortcuts = shortcuts
             .iter()
             .map(|(id, map)| {
-                let cloned: HashMap<String, OwnedValue> = map
+                let cloned: HashMap<String, OwnedVariant> = map
                     .iter()
                     .filter_map(|(k, v)| Some((k.clone(), v.try_clone().ok()?)))
                     .collect();
@@ -295,13 +286,16 @@ impl MockPortal {
             })
             .collect();
 
-        let described: Vec<(String, HashMap<String, Value<'static>>)> = shortcuts
+        let described: Vec<(String, HashMap<String, Variant<'static>>)> = shortcuts
             .iter()
             .map(|(id, map)| {
                 let desc = option_str(map, "description").unwrap_or_default();
                 let mut out = HashMap::new();
-                out.insert("description".to_owned(), Value::from(desc));
-                out.insert("trigger_description".to_owned(), Value::from(String::new()));
+                out.insert("description".to_owned(), Variant::from(desc));
+                out.insert(
+                    "trigger_description".to_owned(),
+                    Variant::from(String::new()),
+                );
                 (id.clone(), out)
             })
             .collect();
@@ -309,27 +303,22 @@ impl MockPortal {
         let code = self.bind_response_code;
         let bus = self.bus.clone();
         let req_for_signal = req_path.clone();
-        self.bus
-            .executor()
-            .spawn(
-                async move {
-                    let mut results: HashMap<String, Value<'_>> = HashMap::new();
-                    if code == 0 {
-                        results.insert("shortcuts".to_owned(), Value::from(described));
-                    }
-                    let _ = bus
-                        .emit_signal(
-                            None::<&str>,
-                            req_for_signal.as_str(),
-                            REQUEST_IFACE,
-                            "Response",
-                            &(code, results),
-                        )
-                        .await;
-                },
-                "mock-bind-shortcuts-response",
-            )
-            .detach();
+        meridian_loop::bus::spawn(async move {
+            let mut results: HashMap<String, Variant<'_>> = HashMap::new();
+            if code == 0 {
+                results.insert("shortcuts".to_owned(), Variant::from(described));
+            }
+            let _ = bus
+                .emit_signal(
+                    None::<&str>,
+                    req_for_signal.as_str(),
+                    REQUEST_IFACE,
+                    "Response",
+                    &(code, results),
+                )
+                .await;
+        })
+        .detach();
 
         OwnedObjectPath::try_from(req_path).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
@@ -342,7 +331,7 @@ impl MockPortal {
         &self,
         session_handle: ObjectPath<'_>,
         parent_window: String,
-        options: HashMap<String, OwnedValue>,
+        options: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         let _ = options;
         self.recorded
@@ -362,7 +351,7 @@ impl MockPortal {
         session_handle: ObjectPath<'_>,
         shortcut_id: &str,
         timestamp: u64,
-        options: HashMap<&str, Value<'_>>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -371,14 +360,14 @@ impl MockPortal {
         session_handle: ObjectPath<'_>,
         shortcut_id: &str,
         timestamp: u64,
-        options: HashMap<&str, Value<'_>>,
+        options: HashMap<&str, Variant<'_>>,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn shortcuts_changed(
         emitter: &SignalEmitter<'_>,
         session_handle: ObjectPath<'_>,
-        shortcuts: Vec<(String, HashMap<String, Value<'_>>)>,
+        shortcuts: Vec<(String, HashMap<String, Variant<'_>>)>,
     ) -> zbus::Result<()>;
 }
 
@@ -400,7 +389,7 @@ fn sanitized_sender(header: &Header<'_>) -> String {
         .unwrap_or_default()
 }
 
-fn option_str(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn option_str(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     map.get(key).and_then(value_as_string)
 }
 
@@ -508,8 +497,11 @@ fn emit_v2_test_signals(server_bus: &Connection, session_path: &str) {
         .await
         .expect("emit Deactivated");
         let mut updated_props = HashMap::new();
-        updated_props.insert("description".to_owned(), Value::from("Play"));
-        updated_props.insert("trigger_description".to_owned(), Value::from("Ctrl+Alt+P"));
+        updated_props.insert("description".to_owned(), Variant::from("Play"));
+        updated_props.insert(
+            "trigger_description".to_owned(),
+            Variant::from("Ctrl+Alt+P"),
+        );
         MockPortal::shortcuts_changed(emitter, sess, vec![("play".to_owned(), updated_props)])
             .await
             .expect("emit ShortcutsChanged");
@@ -744,7 +736,6 @@ fn owner_lost_ignores_stale_prior_owner_transitions() {
             "org.freedesktop.DBus",
             "NameOwnerChanged",
         )
-        .expect("signal builder")
         .build(&(name, old_owner, new_owner))
         .expect("NameOwnerChanged message")
     };
@@ -834,7 +825,6 @@ fn activatable_portal_service_helper() {
     let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
     zbus::block_on(async {
         let bus = Builder::address(address.as_str())
-            .expect("valid starter bus address")
             .build()
             .await
             .expect("activated helper connects to private session bus");

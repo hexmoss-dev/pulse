@@ -17,9 +17,8 @@ use std::{
 
 use meridian_toolkit::subscription::Stream;
 use zbus::{
-    Connection, MatchRule, MessageStream,
+    Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
     message::{Message, Type as MessageType},
-    zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
 use crate::tr;
@@ -35,7 +34,7 @@ const CONFIGURE_MIN_VERSION: u32 = 2;
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-type PortalShortcutList = Vec<(String, HashMap<String, OwnedValue>)>;
+type PortalShortcutList = Vec<(String, HashMap<String, OwnedVariant>)>;
 
 /// Discrete global shortcut actions exposed to the desktop portal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -359,7 +358,7 @@ fn is_sandboxed() -> bool {
 }
 
 async fn register_host_app(bus: &Connection, dest: &str) {
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let options: HashMap<&str, Variant<'_>> = HashMap::new();
     if let Err(error) = bus
         .call_method(
             Some(dest),
@@ -394,7 +393,7 @@ async fn probe_portal(bus: &Connection, dest: &str) -> Option<(String, u32)> {
         tracing::warn!("GlobalShortcuts probe reply for {dest} lacked a bus sender");
         return None;
     };
-    let raw: OwnedValue = reply
+    let raw: OwnedVariant = reply
         .body()
         .deserialize()
         .inspect_err(|error| tracing::warn!("GlobalShortcuts version reply malformed: {error}"))
@@ -419,9 +418,12 @@ async fn create_session(
         .inspect_err(|error| tracing::warn!("CreateSession response subscription failed: {error}"))
         .ok()?;
 
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(handle_token.as_str()));
-    options.insert("session_handle_token", Value::from(session_token.as_str()));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(handle_token.as_str()));
+    options.insert(
+        "session_handle_token",
+        Variant::from(session_token.as_str()),
+    );
 
     let reply = bus
         .call_method(
@@ -487,16 +489,16 @@ async fn bind_shortcuts(
         .map(|action| (action, action.description()))
         .collect();
     // Omit preferred_trigger so Pulse never claims default global chords.
-    let asked: Vec<(&str, HashMap<&str, Value<'_>>)> = descriptions
+    let asked: Vec<(&str, HashMap<&str, Variant<'_>>)> = descriptions
         .iter()
         .map(|(action, desc)| {
             let mut props = HashMap::new();
-            props.insert("description", Value::from(desc.as_str()));
+            props.insert("description", Variant::from(desc.as_str()));
             (action.id(), props)
         })
         .collect();
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(handle_token.as_str()));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(handle_token.as_str()));
 
     let reply = bus
         .call_method(
@@ -542,7 +544,7 @@ async fn configure_shortcuts(
     session_handle: &OwnedObjectPath,
     parent_window: &str,
 ) -> zbus::Result<()> {
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let options: HashMap<&str, Variant<'_>> = HashMap::new();
     if let Err(error) = bus
         .call_method(
             Some(dest),
@@ -577,11 +579,11 @@ async fn close_session(bus: &Connection, dest: &str, session_handle: &OwnedObjec
 async fn subscribe_owner_changes(bus: &Connection, dest: &str) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender("org.freedesktop.DBus")?
-        .interface("org.freedesktop.DBus")?
-        .member("NameOwnerChanged")?
-        .arg(0, dest)?
-        .build();
+        .sender("org.freedesktop.DBus")
+        .interface("org.freedesktop.DBus")
+        .member("NameOwnerChanged")
+        .arg(0, dest)
+        .build()?;
     MessageStream::for_match_rule(rule, bus, None).await
 }
 
@@ -599,10 +601,10 @@ async fn subscribe_request_response(
 ) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(portal_owner)?
-        .interface(REQUEST_IFACE)?
-        .member("Response")?
-        .build();
+        .sender(portal_owner)
+        .interface(REQUEST_IFACE)
+        .member("Response")
+        .build()?;
     MessageStream::for_match_rule(rule, bus, None).await
 }
 
@@ -612,10 +614,10 @@ async fn subscribe_portal_signals(
 ) -> zbus::Result<MessageStream> {
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(portal_owner)?
-        .path(PORTAL_PATH)?
-        .interface(PORTAL_IFACE)?
-        .build();
+        .sender(portal_owner)
+        .path(PORTAL_PATH)
+        .interface(PORTAL_IFACE)
+        .build()?;
     MessageStream::for_match_rule(rule, bus, None).await
 }
 
@@ -626,7 +628,7 @@ async fn wait_request_response(
     portal_owner: &str,
     request_path: &str,
     rx: &async_channel::Receiver<Command>,
-) -> Option<(u32, HashMap<String, OwnedValue>)> {
+) -> Option<(u32, HashMap<String, OwnedVariant>)> {
     loop {
         let bus_event = select_either(next_message(responses), next_message(owner_changes));
         match select_either(bus_event, rx.recv()).await {
@@ -638,7 +640,7 @@ async fn wait_request_response(
                 if path_matches
                     && let Ok(parsed) = msg
                         .body()
-                        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                        .deserialize::<(u32, HashMap<String, OwnedVariant>)>()
                 {
                     return Some(parsed);
                 }
@@ -669,7 +671,7 @@ fn handle_portal_signal(
         "Activated" => {
             if let Ok((path, id, _timestamp, _options)) =
                 msg.body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
                 && path == *session_handle
                 && let Some(action) = ShortcutAction::from_id(&id)
             {
@@ -679,7 +681,7 @@ fn handle_portal_signal(
         "Deactivated" => {
             if let Ok((path, id, _timestamp, _options)) =
                 msg.body()
-                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                    .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
                 && path == *session_handle
                 && let Some(action) = ShortcutAction::from_id(&id)
             {
@@ -706,7 +708,7 @@ fn next_token(prefix: &str) -> String {
     format!("{prefix}_{}_{}", std::process::id(), seq)
 }
 
-fn extract_session_handle(results: &HashMap<String, OwnedValue>) -> Option<OwnedObjectPath> {
+fn extract_session_handle(results: &HashMap<String, OwnedVariant>) -> Option<OwnedObjectPath> {
     let raw = results.get("session_handle")?.try_clone().ok()?;
     if let Ok(path) = OwnedObjectPath::try_from(raw.try_clone().ok()?) {
         return Some(path);
@@ -715,7 +717,7 @@ fn extract_session_handle(results: &HashMap<String, OwnedValue>) -> Option<Owned
     OwnedObjectPath::try_from(text).ok()
 }
 
-fn extract_shortcuts_from_results(results: &HashMap<String, OwnedValue>) -> Vec<BoundShortcut> {
+fn extract_shortcuts_from_results(results: &HashMap<String, OwnedVariant>) -> Vec<BoundShortcut> {
     let Some(raw) = results.get("shortcuts").and_then(|v| v.try_clone().ok()) else {
         return Vec::new();
     };
@@ -748,7 +750,7 @@ fn parse_bound_shortcuts(raw: PortalShortcutList) -> Vec<BoundShortcut> {
     out
 }
 
-fn value_as_string(value: &OwnedValue) -> Option<String> {
+fn value_as_string(value: &OwnedVariant) -> Option<String> {
     let cloned = value.try_clone().ok()?;
     String::try_from(cloned).ok()
 }
