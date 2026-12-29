@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.5.0" date="2026-12-29">
+      <description>
+        <p>Audio Player adds a jump-to-current-track button in playlist headers, displays aligned 1-based track numbers in playlist rows with the active track highlighted, drops the redundant stop-after-current header badge in favor of the active button highlight, floats the selection pill cleanly over docked playlist rows, activates and monitors the global shortcuts portal with error toasts when configuration fails, preserves playback position across reopened audio outputs and failed seeks, enforces MPRIS seek and OpenUri checks, registers audio/matroska and audio/vnd.wave MIME types, and builds against meridian-toolkit and meridian-media 0.10.0.</p>
+        <p xml:lang="uk">Аудіоплеєр додає кнопку переходу до поточної доріжки в заголовках списку, показує вирівняні номери доріжок з 1 у рядках списку з підсвічуванням активної, прибирає зайвий значок зупинки після поточної доріжки на користь підсвічування кнопки, накладає плаваючу панель вибору поверх рядків прикріпленого списку, активує й відстежує портал глобальних скорочень із повідомленням про помилку налаштування, зберігає позицію відтворення при повторному відкритті аудіовиходу та невдалому перемотуванні, перевіряє запити MPRIS Seek і OpenUri, реєструє MIME-типи audio/matroska та audio/vnd.wave і збирається з meridian-toolkit та meridian-media 0.10.0.</p>
+        <p xml:lang="ru">Аудиоплеер добавляет кнопку перехода к текущему треку в заголовках списка, показывает выровненные номера дорожек с 1 в строках списка с подсветкой активной, убирает лишний значок остановки после текущего трека в пользу подсветки кнопки, накладывает плавающую панель выбора поверх строк прикреплённого списка, активирует и отслеживает портал глобальных сочетаний клавиш с уведомлением об ошибке настройки, сохраняет позицию воспроизведения при повторном открытии аудиовыхода и неудачной перемотке, проверяет запросы MPRIS Seek и OpenUri, регистрирует MIME-типы audio/matroska и audio/vnd.wave и собирается с meridian-toolkit и meridian-media 0.10.0.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-26">
       <description>
         <p>Audio Player introduces a compact player deck with a detachable playlist window that continues playback as a standalone player when the main window closes, adds queue undo, multi-select, virtualized drag-and-drop reordering, global shortcuts, open-mode and background playback preferences, and Player submenu actions for file context menus, confirms destructive playlist actions, keeps window sizing steady when toggling stop-after-current, and builds against meridian-toolkit and meridian-media 0.9.0.</p>
