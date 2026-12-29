@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -148,6 +148,11 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Tue Dec 29 2026 sachesi <xsachesi@pm.me> - 0.5.0-1
+- Add jump-to-current-track button, 1-based playlist track numbers, and active stop-after button indicator
+- Activate and monitor the global shortcuts portal, preserve seek and reopened-output playback position, and enforce MPRIS and regular-file bounds
+- Register audio/matroska and audio/vnd.wave MIME types and build against meridian 0.10.0 and zbus 6.9
+
 * Sat Dec 26 2026 sachesi <xsachesi@pm.me> - 0.4.0-1
 - Add compact player deck, detachable playlist, and standalone playlist mode
 - Add queue undo, multi-select, virtualized reordering, and global shortcuts
