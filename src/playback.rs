@@ -76,7 +76,7 @@ impl Pulse {
         self.scrubbing = None;
         self.last_position = start_position;
         self.displayed_second = start_position.as_secs();
-        self.prev_restart_ready = start_position > RESTART_THRESHOLD;
+        self.prev_restart_ready = self.queue.len() > 1 && start_position > RESTART_THRESHOLD;
         self.status = if autoplay {
             PlaybackStatus::Playing
         } else {
@@ -317,7 +317,7 @@ impl Pulse {
         let pos = self.engine.position();
         self.last_position = pos;
         self.mpris.set_position(pos);
-        let restart_ready = pos > RESTART_THRESHOLD;
+        let restart_ready = self.queue.len() > 1 && pos > RESTART_THRESHOLD;
         if restart_ready != self.prev_restart_ready {
             self.prev_restart_ready = restart_ready;
             self.sync_mpris();
@@ -450,8 +450,7 @@ impl Pulse {
                     self.stop_playback();
                     return true;
                 }
-                self.go_next(true);
-                true
+                self.go_next(true)
             }
             EngineEvent::Error {
                 generation,
@@ -480,8 +479,8 @@ impl Pulse {
             MprisCommand::Pause => self.set_playing(false),
             MprisCommand::PlayPause => self.toggle_play_pause(),
             MprisCommand::Stop => self.stop_playback(),
-            MprisCommand::Next => self.go_next(false),
-            MprisCommand::Previous => self.go_previous(),
+            MprisCommand::Next => return self.go_next(false),
+            MprisCommand::Previous => return self.go_previous(),
             MprisCommand::SeekOffsetUs(offset_us) => self.seek_by_micros(offset_us),
             MprisCommand::SetPosition(pos) => self.seek_to(pos),
             MprisCommand::SetVolume(vol) => self.set_volume(vol, true),
@@ -637,13 +636,7 @@ impl Pulse {
                 true
             }
             ShortcutAction::Previous => self.jump_previous(),
-            ShortcutAction::Next => {
-                if self.queue.is_empty() {
-                    return false;
-                }
-                self.go_next(false);
-                true
-            }
+            ShortcutAction::Next => self.go_next(false),
             ShortcutAction::StopAfterCurrent => self.apply(Message::ToggleStopAfterCurrent),
             ShortcutAction::SeekForward => self.seek_by_percent(SHORTCUT_SEEK_SHARE),
             ShortcutAction::SeekBackward => self.seek_by_percent(-SHORTCUT_SEEK_SHARE),
@@ -759,37 +752,46 @@ impl Pulse {
     }
 
     pub(crate) fn jump_previous(&mut self) -> bool {
-        if self.queue.is_empty() {
+        if self.queue.len() <= 1 {
             return false;
         }
-        let autoplay = self.is_playing();
-        if self.queue.step_previous().is_some() {
-            self.load_current(Duration::ZERO, autoplay);
-        } else if self.queue.current().is_some() {
-            self.seek_to(Duration::ZERO);
-        }
-        true
+        self.step_or_restart_previous()
     }
 
-    pub(crate) fn go_next(&mut self, auto_advance: bool) {
+    pub(crate) fn go_next(&mut self, auto_advance: bool) -> bool {
+        if !auto_advance && self.queue.len() <= 1 {
+            return false;
+        }
         let autoplay = auto_advance || self.is_playing();
         if self.queue.advance_next(auto_advance).is_some() {
             self.load_current(Duration::ZERO, autoplay);
         } else {
             self.stop_playback();
         }
+        true
     }
 
-    pub(crate) fn go_previous(&mut self) {
+    pub(crate) fn go_previous(&mut self) -> bool {
+        if self.queue.len() <= 1 {
+            return false;
+        }
         if self.current_position() > RESTART_THRESHOLD {
             self.seek_to(Duration::ZERO);
-            return;
+            return true;
         }
+        self.step_or_restart_previous()
+    }
+
+    fn step_or_restart_previous(&mut self) -> bool {
         let autoplay = self.is_playing();
         if self.queue.step_previous().is_some() {
             self.load_current(Duration::ZERO, autoplay);
+            true
         } else if self.queue.current().is_some() {
             self.seek_to(Duration::ZERO);
+            true
+        } else {
+            false
         }
     }
 
@@ -941,7 +943,7 @@ impl Pulse {
         };
         self.last_position = clamped;
         self.displayed_second = clamped.as_secs();
-        self.prev_restart_ready = clamped > RESTART_THRESHOLD;
+        self.prev_restart_ready = self.queue.len() > 1 && clamped > RESTART_THRESHOLD;
         self.engine.seek(clamped);
         self.mpris.notify_seeked(clamped);
         self.sync_mpris();

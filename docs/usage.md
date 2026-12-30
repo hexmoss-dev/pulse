@@ -27,7 +27,7 @@ The top of the window is the player. It stays the same compact size whether the 
 - The whole track's waveform, which is the seek bar: clicking or dragging anywhere along it seeks there, and the played part is drawn in the accent color. Waveforms decode once in the background and are cached on disk by file path, modification time, and size, so reopening a track is immediate.
 - Shuffle, Previous, Play or Pause, Next, Repeat (off, repeat playlist, repeat one), and Stop After Current Track, with Mute and the volume slider below them (or beside them when a tiled window is at least 420 pixels wide).
 
-Pressing Previous (`Ctrl+Left`) restarts the current track when playback is more than 3 seconds in, and moves to the previous track otherwise.
+With more than one track queued, pressing Previous (`Ctrl+Left`) restarts the current track when playback is more than 3 seconds in, and moves to the previous track otherwise; with a single track queued, Previous and Next are disabled.
 
 ## The playlist
 

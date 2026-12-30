@@ -184,6 +184,36 @@ fn repeat_modes_control_auto_advance_and_wrap() {
 }
 
 #[test]
+fn single_track_disables_manual_step_while_preserving_auto_advance_repeat() {
+    let mut queue = Queue::new();
+    queue.append(paths(&["solo.flac"]));
+
+    for shuffle in [false, true] {
+        queue.set_shuffle_with_seed(shuffle, 13);
+        for (mode, expected_auto) in [
+            (RepeatMode::Off, None),
+            (RepeatMode::One, Some(0)),
+            (RepeatMode::Queue, Some(0)),
+        ] {
+            queue.set_repeat(mode);
+            assert!(
+                !queue.can_go_next(),
+                "can_go_next must be false for 1 track (shuffle={shuffle}, repeat={mode:?})"
+            );
+            assert!(
+                !queue.can_go_previous(),
+                "can_go_previous must be false for 1 track (shuffle={shuffle}, repeat={mode:?})"
+            );
+            assert_eq!(queue.advance_next(false), None);
+            assert_eq!(queue.step_previous(), None);
+            assert_eq!(queue.current_index(), Some(0));
+            assert_eq!(queue.advance_next(true), expected_auto);
+            assert_eq!(queue.current_index(), Some(0));
+        }
+    }
+}
+
+#[test]
 fn removing_current_track_under_shuffle_advances_in_shuffle_order() {
     let mut queue = Queue::new();
     let ids = queue.append(paths(&["1.mp3", "2.mp3", "3.mp3", "4.mp3", "5.mp3"]));

@@ -1148,3 +1148,195 @@ fn global_shortcut_volume_up_and_down_step_repeat_unmute_and_clamp() {
         ShortcutAction::VolumeUp,
     )));
 }
+
+fn assert_single_track_step_noop(
+    driver: &mut AppDriver<Pulse>,
+    expected_status: PlaybackStatus,
+    expected_pos: Duration,
+    selected_id: u64,
+    action_name: &str,
+    trigger: impl FnOnce(&mut AppDriver<Pulse>),
+) {
+    let gen_before = driver.with(|p| p.engine.generation());
+    let mpris_pos_before = driver.with(|p| p.mpris.position_us());
+    trigger(driver);
+    assert_eq!(
+        driver.with(|p| p.status),
+        expected_status,
+        "{action_name} changed single-track status"
+    );
+    assert_eq!(
+        driver.with(|p| p.queue.current_index()),
+        Some(0),
+        "{action_name} changed single-track index"
+    );
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        expected_pos,
+        "{action_name} changed single-track position"
+    );
+    assert_eq!(
+        driver.with(|p| p.engine.generation()),
+        gen_before,
+        "{action_name} reloaded or stopped single-track engine"
+    );
+    assert_eq!(
+        driver.with(|p| p.mpris.position_us()),
+        mpris_pos_before,
+        "{action_name} altered single-track MPRIS position"
+    );
+    assert_eq!(
+        driver.with(|p| p.selected_ids().to_vec()),
+        [selected_id],
+        "{action_name} cleared selection on single-track no-op"
+    );
+}
+
+fn assert_single_track_capabilities_disabled(driver: &AppDriver<Pulse>, mode: RepeatMode) {
+    assert!(!driver.with(|p| p.queue.can_go_next()), "{mode:?}");
+    assert!(!driver.with(|p| p.queue.can_go_previous()), "{mode:?}");
+    assert!(!driver.with(Pulse::can_step_previous), "{mode:?}");
+    let mpris = driver.with(|p| p.mpris.state());
+    assert!(!mpris.can_go_next, "MPRIS CanGoNext ({mode:?})");
+    assert!(!mpris.can_go_previous, "MPRIS CanGoPrevious ({mode:?})");
+    let standalone = driver.with(crate::ui::StandalonePlayback::of);
+    assert!(!standalone.can_go_next, "Standalone Next ({mode:?})");
+    assert!(
+        !standalone.can_step_previous,
+        "Standalone Previous ({mode:?})"
+    );
+}
+
+type DriverAction = fn(&mut AppDriver<Pulse>);
+
+fn single_track_step_triggers() -> [(&'static str, DriverAction); 10] {
+    use meridian_toolkit::tray::TrayEvent;
+
+    [
+        ("Message::Next", |d| d.send(Message::Next)),
+        ("Message::Previous", |d| d.send(Message::Previous)),
+        ("<Control>Right", |d| d.shortcut("<Control>Right")),
+        ("<Control>Left", |d| d.shortcut("<Control>Left")),
+        ("ShortcutAction::Next", |d| {
+            d.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+                ShortcutAction::Next,
+            )));
+        }),
+        ("ShortcutAction::Previous", |d| {
+            d.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+                ShortcutAction::Previous,
+            )));
+        }),
+        ("MprisCommand::Next", |d| {
+            d.send(Message::Mpris(MprisCommand::Next));
+        }),
+        ("MprisCommand::Previous", |d| {
+            d.send(Message::Mpris(MprisCommand::Previous));
+        }),
+        ("Tray next", |d| {
+            d.send(Message::Tray(TrayEvent::MenuItem {
+                id: "next".to_owned(),
+                activation_token: None,
+            }));
+        }),
+        ("Tray previous", |d| {
+            d.send(Message::Tray(TrayEvent::MenuItem {
+                id: "previous".to_owned(),
+                activation_token: None,
+            }));
+        }),
+    ]
+}
+
+fn assert_single_track_auto_advance(driver: &mut AppDriver<Pulse>, solo_id: u64) {
+    for mode in [RepeatMode::One, RepeatMode::Queue] {
+        driver.send(Message::SetRepeat(mode));
+        driver.send(Message::Play);
+        driver.send(Message::Scrub(0.5, false));
+        let generation = driver.with(|p| p.engine.generation());
+        driver.send(Message::Engine(EngineEvent::TrackEnded { generation }));
+        assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+        assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+        assert_eq!(driver.with(|p| p.last_position), Duration::ZERO);
+        assert_ne!(driver.with(|p| p.engine.generation()), generation);
+        assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [solo_id]);
+    }
+    driver.send(Message::SetRepeat(RepeatMode::Off));
+    driver.send(Message::Play);
+    let generation = driver.with(|p| p.engine.generation());
+    driver.send(Message::Engine(EngineEvent::TrackEnded { generation }));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
+    assert_eq!(driver.with(|p| p.last_position), Duration::ZERO);
+}
+
+#[test]
+fn single_track_manual_previous_and_next_are_noops_while_auto_advance_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-solo.wav", 8);
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 1 && p.current_waveform_bins().is_some())
+    });
+    driver.shortcut("F8");
+    let solo_id = driver.with(|p| p.queue.ids()[0]);
+    driver.send(Message::SetSelection(vec![solo_id]));
+
+    let pos = Duration::from_secs(4);
+    let triggers = single_track_step_triggers();
+    for mode in [RepeatMode::Off, RepeatMode::One, RepeatMode::Queue] {
+        driver.send(Message::SetRepeat(mode));
+        for status in [PlaybackStatus::Playing, PlaybackStatus::Paused] {
+            driver.send(if status == PlaybackStatus::Playing {
+                Message::Play
+            } else {
+                Message::Pause
+            });
+            driver.send(Message::Scrub(0.5, false));
+            assert_eq!(driver.with(Pulse::current_position), pos);
+            assert_single_track_capabilities_disabled(&driver, mode);
+            for (name, trigger) in triggers {
+                assert_single_track_step_noop(&mut driver, status, pos, solo_id, name, trigger);
+            }
+        }
+    }
+    assert_single_track_auto_advance(&mut driver, solo_id);
+}
+
+#[test]
+fn single_track_step_messages_report_no_change() {
+    use meridian_toolkit::App;
+
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-solo.wav", 8);
+    let driver = new_driver(dir.path());
+    let mut app = Pulse::new_for_test(
+        driver.sender(),
+        dir.path().join("state-noop.json"),
+        dir.path().join("cache-noop"),
+    );
+    app.apply(Message::CollectedPaths {
+        generation: app.open_generation,
+        paths: vec![track],
+        replace: true,
+        origin: crate::OpenOrigin::External,
+    });
+    app.queue.set_repeat(RepeatMode::Queue);
+    app.seek_to(Duration::from_secs(4));
+
+    for msg in [
+        Message::Next,
+        Message::Previous,
+        Message::Mpris(MprisCommand::Next),
+        Message::Mpris(MprisCommand::Previous),
+        Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(ShortcutAction::Next)),
+        Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(ShortcutAction::Previous)),
+    ] {
+        assert!(!App::update_changed(&mut app, msg));
+    }
+    assert_eq!(app.status, PlaybackStatus::Playing);
+    assert_eq!(app.last_position, Duration::from_secs(4));
+}

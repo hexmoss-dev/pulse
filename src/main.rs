@@ -675,7 +675,8 @@ impl Pulse {
     }
 
     pub(crate) fn can_step_previous(&self) -> bool {
-        self.queue.can_go_previous() || self.current_position() > RESTART_THRESHOLD
+        self.queue.len() > 1
+            && (self.queue.can_go_previous() || self.current_position() > RESTART_THRESHOLD)
     }
 
     pub(crate) fn current_position(&self) -> Duration {
@@ -826,8 +827,8 @@ impl Pulse {
                 }
                 self.stop_after_current = !self.stop_after_current;
             }
-            Message::Next => self.go_next(false),
-            Message::Previous => self.go_previous(),
+            Message::Next => return self.go_next(false),
+            Message::Previous => return self.go_previous(),
             Message::ToggleShuffle => {
                 self.queue.set_shuffle(!self.queue.shuffle());
                 self.sync_mpris();

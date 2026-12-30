@@ -185,6 +185,35 @@ fn playback_menu_dispatches_transport_and_stop_controls() {
 }
 
 #[test]
+fn single_track_disables_previous_and_next_in_playback_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = write_wav(dir.path(), "01-solo.wav", 8);
+    let mut driver = menu_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("track and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 1 && p.current_waveform_bins().is_some())
+    });
+
+    // Scrub past RESTART_THRESHOLD (3s) so position > 3s is covered too.
+    driver.send(Message::Scrub(0.5, false));
+    let playback = tr!("shortcut-section-playback");
+    for mode in [RepeatMode::Off, RepeatMode::Queue, RepeatMode::One] {
+        driver.send(Message::SetRepeat(mode));
+        assert!(
+            !find_item(&driver, &playback, &tr!("action-previous")).enabled,
+            "Previous menu item must stay disabled for a single track ({mode:?})"
+        );
+        assert!(
+            !find_item(&driver, &playback, &tr!("action-next")).enabled,
+            "Next menu item must stay disabled for a single track ({mode:?})"
+        );
+    }
+}
+
+#[test]
 fn playback_menu_tracks_shuffle_repeat_stop_after_and_volume() {
     let dir = tempfile::tempdir().unwrap();
     let (mut driver, _) = loaded_driver(dir.path(), &["01-alpha.wav", "02-beta.wav"]);

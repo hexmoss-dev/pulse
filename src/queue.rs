@@ -494,7 +494,7 @@ impl Queue {
 
     /// Whether advancing to a next track is possible.
     pub fn can_go_next(&self) -> bool {
-        if self.items.is_empty() {
+        if self.items.len() <= 1 {
             return false;
         }
         if self.repeat == RepeatMode::Queue {
@@ -506,7 +506,7 @@ impl Queue {
 
     /// Whether stepping to a previous track is possible.
     pub fn can_go_previous(&self) -> bool {
-        if self.items.is_empty() {
+        if self.items.len() <= 1 {
             return false;
         }
         if self.repeat == RepeatMode::Queue {
@@ -524,6 +524,9 @@ impl Queue {
         if auto_advance && self.repeat == RepeatMode::One {
             return self.current;
         }
+        if !auto_advance && self.items.len() <= 1 {
+            return None;
+        }
         let pos = self.order_position().unwrap_or(0);
         let len = self.order_len();
         let next_pos = if pos + 1 < len {
@@ -540,7 +543,7 @@ impl Queue {
 
     /// Moves to the previous track in playback order.
     pub fn step_previous(&mut self) -> Option<usize> {
-        if self.items.is_empty() {
+        if self.items.len() <= 1 {
             return None;
         }
         let pos = self.order_position().unwrap_or(0);
