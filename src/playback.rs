@@ -764,6 +764,10 @@ impl Pulse {
         }
         let autoplay = auto_advance || self.is_playing();
         if self.queue.advance_next(auto_advance).is_some() {
+            if !auto_advance {
+                self.reorder.cancel();
+                self.clear_selection_state();
+            }
             self.load_current(Duration::ZERO, autoplay);
         } else {
             self.stop_playback();
@@ -785,6 +789,8 @@ impl Pulse {
     fn step_or_restart_previous(&mut self) -> bool {
         let autoplay = self.is_playing();
         if self.queue.step_previous().is_some() {
+            self.reorder.cancel();
+            self.clear_selection_state();
             self.load_current(Duration::ZERO, autoplay);
             true
         } else if self.queue.current().is_some() {

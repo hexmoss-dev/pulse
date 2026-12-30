@@ -1340,3 +1340,133 @@ fn single_track_step_messages_report_no_change() {
     assert_eq!(app.status, PlaybackStatus::Playing);
     assert_eq!(app.last_position, Duration::from_secs(4));
 }
+
+fn assert_step_clears_selection(
+    driver: &mut AppDriver<Pulse>,
+    selected: &[u64],
+    selecting: bool,
+    expected_index: usize,
+    label: &str,
+    trigger: DriverAction,
+) {
+    if selecting {
+        driver.send(Message::SetSelecting(true));
+    }
+    driver.send(Message::SetSelection(selected.to_vec()));
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), selected);
+    trigger(driver);
+    assert_eq!(
+        driver.with(|p| p.queue.current_index()),
+        Some(expected_index),
+        "{label} did not switch to index {expected_index}"
+    );
+    assert!(
+        driver.with(|p| p.selected_ids.is_empty() && p.selected_set.is_empty()),
+        "{label} left playlist selection populated"
+    );
+    assert_eq!(
+        driver.with(|p| p.selection_anchor),
+        None,
+        "{label} left selection_anchor set"
+    );
+    assert!(
+        !driver.with(|p| p.selecting),
+        "{label} left selecting mode active"
+    );
+}
+
+fn manual_switch_cases() -> [(&'static str, bool, usize, DriverAction); 8] {
+    use meridian_toolkit::tray::TrayEvent;
+
+    [
+        ("UI Next Track", false, 1, |d| d.press("Next Track")),
+        ("UI Previous Track", true, 0, |d| d.press("Previous Track")),
+        ("<Control>Right", false, 1, |d| d.shortcut("<Control>Right")),
+        ("<Control>Left", false, 0, |d| d.shortcut("<Control>Left")),
+        ("MprisCommand::Next", false, 1, |d| {
+            d.send(Message::Mpris(MprisCommand::Next));
+        }),
+        ("MprisCommand::Previous", false, 0, |d| {
+            d.send(Message::Mpris(MprisCommand::Previous));
+        }),
+        ("Tray next", false, 1, |d| {
+            d.send(Message::Tray(TrayEvent::MenuItem {
+                id: "next".to_owned(),
+                activation_token: None,
+            }));
+        }),
+        ("Tray previous", false, 0, |d| {
+            d.send(Message::Tray(TrayEvent::MenuItem {
+                id: "previous".to_owned(),
+                activation_token: None,
+            }));
+        }),
+    ]
+}
+
+#[test]
+fn manual_track_switch_clears_playlist_selection_while_auto_advance_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tracks: Vec<_> = (1..=3)
+        .map(|i| write_wav(dir.path(), &format!("{i:02}-track.wav"), 8))
+        .collect();
+    let mut driver = super::new_driver_sized(dir.path(), 360.0, 720.0);
+    driver.send(Message::OpenPaths {
+        paths: tracks,
+        replace: true,
+    });
+    driver.run_until("tracks queued and waveform ready", |d| {
+        d.with(|p| p.queue.len() == 3 && p.current_waveform_bins().is_some())
+    });
+    driver.shortcut("F8");
+    driver.settle();
+    let ids = super::queued_ids(&driver);
+
+    for (label, selecting, expected_index, trigger) in manual_switch_cases() {
+        assert_step_clears_selection(
+            &mut driver,
+            &[ids[0], ids[2]],
+            selecting,
+            expected_index,
+            label,
+            trigger,
+        );
+    }
+
+    assert_step_clears_selection(
+        &mut driver,
+        &[ids[0], ids[2]],
+        false,
+        1,
+        "ShortcutAction::Next",
+        |d| {
+            d.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+                ShortcutAction::Next,
+            )));
+        },
+    );
+    driver.run_until("track 1 waveform ready", |d| {
+        d.with(|p| p.current_waveform_bins().is_some())
+    });
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(driver.with(Pulse::current_position), Duration::from_secs(4));
+    assert_step_clears_selection(
+        &mut driver,
+        &[ids[1], ids[2]],
+        true,
+        0,
+        "ShortcutAction::Previous",
+        |d| {
+            d.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+                ShortcutAction::Previous,
+            )));
+        },
+    );
+
+    driver.send(Message::SetSelection(vec![ids[0], ids[2]]));
+    let generation = driver.with(|p| p.engine.generation());
+    driver.send(Message::Engine(EngineEvent::TrackEnded { generation }));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.selected_ids().to_vec()), [ids[0], ids[2]]);
+    assert!(driver.with(|p| p.is_selected(ids[0]) && p.is_selected(ids[2])));
+}
