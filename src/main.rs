@@ -42,7 +42,8 @@ use crate::{
     config::{Config, OpenMode},
     engine::{AudioEngine, EngineEvent},
     global_shortcuts::{
-        GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState, ShortcutAction,
+        GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState, GlobalShortcutsStatus,
+        ShortcutAction,
     },
     metadata::TrackMeta,
     mpris::{MprisCommand, MprisService, MprisState, PlaybackStatus},
@@ -251,6 +252,8 @@ pub enum Message {
         generation: u64,
     },
     ConfigureGlobalShortcuts,
+    RetryGlobalShortcuts,
+    DismissGlobalShortcutsNotice,
     SetOpenMode(OpenMode),
     SetKeepInBackground(bool),
     ConfigChanged(Config),
@@ -637,6 +640,16 @@ impl Pulse {
         self.global_shortcuts.configure(parent_window.into());
     }
 
+    pub(crate) fn retry_global_shortcuts(&mut self) {
+        if self.global_shortcuts_state.status != GlobalShortcutsStatus::Declined
+            || self.global_shortcuts_state.retry_pending
+        {
+            return;
+        }
+        self.global_shortcuts_state.retry_pending = true;
+        self.global_shortcuts.retry_bind();
+    }
+
     pub(crate) fn current_cover(&self) -> Option<&Arc<[u8]>> {
         let path = &self.queue.current()?.path;
         let entry = self.covers.get(path)?;
@@ -803,10 +816,6 @@ impl Pulse {
             Message::ShortcutRepeat { action, generation } => {
                 return self.step_shortcut_repeat(action, generation);
             }
-            Message::ConfigureGlobalShortcuts => {
-                self.configure_global_shortcuts(String::new());
-                return false;
-            }
             Message::SetOpenMode(mode) => return self.set_open_mode(mode),
             Message::SetKeepInBackground(keep) => return self.set_keep_in_background(keep),
             Message::ConfigChanged(next) => return self.apply_config_changed(next),
@@ -817,6 +826,18 @@ impl Pulse {
 
     fn apply_control(&mut self, message: Message) -> bool {
         match message {
+            Message::ConfigureGlobalShortcuts => {
+                let cleared = std::mem::take(&mut self.global_shortcuts_state.still_declined);
+                self.configure_global_shortcuts(String::new());
+                return cleared;
+            }
+            Message::RetryGlobalShortcuts => {
+                self.retry_global_shortcuts();
+                return false;
+            }
+            Message::DismissGlobalShortcutsNotice => {
+                return std::mem::take(&mut self.global_shortcuts_state.still_declined);
+            }
             Message::TogglePlayPause => self.toggle_play_pause(),
             Message::Play => self.set_playing(true),
             Message::Pause => self.set_playing(false),

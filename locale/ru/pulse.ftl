@@ -47,6 +47,7 @@ action-remove-selected = Убрать
 action-move-up = Переместить выше
 action-move-down = Переместить ниже
 action-configure-shortcuts = Настроить глобальные сочетания
+action-try-again = Попробовать снова
 
 menu-file = Файл
 menu-view = Вид
@@ -84,7 +85,7 @@ preferences-global-shortcuts = Глобальные сочетания клав�
 global-shortcuts-connecting = Проверка поддержки глобальных сочетаний…
 global-shortcuts-ready = Управляйте воспроизведением клавишами, которые работают в любом приложении.
 global-shortcuts-fixed = Клавиши воспроизведения задаются в системных параметрах.
-global-shortcuts-declined = Клавиши воспроизведения отклонены.
+global-shortcuts-declined = Глобальные сочетания отклонены. Разрешите их в системных параметрах и попробуйте снова.
 global-shortcuts-unavailable = Глобальные сочетания недоступны в этой системе.
 global-shortcuts-not-set = Не задано
 global-shortcut-play = Воспроизвести / сначала
@@ -111,6 +112,7 @@ toast-no-audio-found = Поддерживаемые аудиофайлы не н
 toast-cannot-open = Не удалось воспроизвести «{ $name }»: { $error }
 toast-cannot-choose = Не удалось открыть выбор файлов: { $error }
 toast-cannot-configure-shortcuts = Не удалось настроить глобальные сочетания: { $error }
+toast-global-shortcuts-still-declined = Глобальные сочетания всё ещё отклонены. Сначала разрешите их в системных параметрах.
 toast-playlist-cleared = Список воспроизведения очищен
 toast-playlist-replaced = Список воспроизведения заменён
 

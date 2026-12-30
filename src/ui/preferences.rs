@@ -3,7 +3,12 @@
 
 use meridian_toolkit::{prelude::*, style};
 
-use crate::{Message, Pulse, config::OpenMode, global_shortcuts::GlobalShortcutsStatus, tr};
+use crate::{
+    Message, Pulse,
+    config::OpenMode,
+    global_shortcuts::{BoundShortcut, GlobalShortcutsStatus},
+    tr,
+};
 
 pub fn preferences_dialog(pulse: &Pulse) -> View<Message> {
     let keep = pulse.config.keep_in_background;
@@ -47,41 +52,73 @@ pub fn preferences_dialog(pulse: &Pulse) -> View<Message> {
 }
 
 fn global_shortcuts_section(pulse: &Pulse) -> Section<Message> {
+    let status = pulse.global_shortcuts_state.status;
     let configurable = pulse.can_configure_global_shortcuts();
-    let status = match pulse.global_shortcuts_state.status {
+    let description = match status {
         GlobalShortcutsStatus::Connecting => tr!("global-shortcuts-connecting"),
         GlobalShortcutsStatus::Ready if configurable => tr!("global-shortcuts-ready"),
         GlobalShortcutsStatus::Ready => tr!("global-shortcuts-fixed"),
         GlobalShortcutsStatus::Declined => tr!("global-shortcuts-declined"),
         GlobalShortcutsStatus::Unavailable => tr!("global-shortcuts-unavailable"),
     };
-    let mut shown = section(tr!("preferences-global-shortcuts")).description(status);
-    if pulse.global_shortcuts_state.status == GlobalShortcutsStatus::Ready
-        && !pulse.global_shortcuts_state.shortcuts.is_empty()
+    let mut shown = section(tr!("preferences-global-shortcuts")).description(description);
+    if status == GlobalShortcutsStatus::Ready && !pulse.global_shortcuts_state.shortcuts.is_empty()
     {
-        let shortcut_rows: Vec<View<Message>> = pulse
-            .global_shortcuts_state
-            .shortcuts
-            .iter()
-            .map(|shortcut| {
-                let trigger = if shortcut.trigger_description.is_empty() {
-                    label(tr!("global-shortcuts-not-set")).opacity(style::DIM)
-                } else {
-                    label(shortcut.trigger_description.clone())
-                };
-                list_row(shortcut.description.clone())
-                    .suffix(trigger)
-                    .into()
-            })
-            .collect();
-        shown = shown.rows(shortcut_rows);
+        shown = shown.rows(shortcut_rows(&pulse.global_shortcuts_state.shortcuts));
     }
-    if configurable {
+    if let Some(actions) = global_shortcuts_actions(status, configurable) {
+        shown = shown.content(actions);
+    }
+    if status == GlobalShortcutsStatus::Declined && pulse.global_shortcuts_state.still_declined {
         shown = shown.content(
-            button(tr!("action-configure-shortcuts"))
-                .align(Align::Start, Align::Center)
-                .on_press(Message::ConfigureGlobalShortcuts),
+            banner(tr!("toast-global-shortcuts-still-declined"))
+                .warning()
+                .on_dismiss(Message::DismissGlobalShortcutsNotice),
         );
     }
     shown
+}
+
+fn shortcut_rows(shortcuts: &[BoundShortcut]) -> Vec<View<Message>> {
+    shortcuts
+        .iter()
+        .map(|shortcut| {
+            let trigger = if shortcut.trigger_description.is_empty() {
+                label(tr!("global-shortcuts-not-set")).opacity(style::DIM)
+            } else {
+                label(shortcut.trigger_description.clone())
+            };
+            list_row(shortcut.description.clone())
+                .suffix(trigger)
+                .into()
+        })
+        .collect()
+}
+
+fn global_shortcuts_actions(
+    status: GlobalShortcutsStatus,
+    configurable: bool,
+) -> Option<View<Message>> {
+    let mut actions: Vec<View<Message>> = Vec::new();
+    if configurable {
+        actions.push(
+            button(tr!("action-configure-shortcuts"))
+                .align(Align::Start, Align::Center)
+                .on_press(Message::ConfigureGlobalShortcuts)
+                .into(),
+        );
+    }
+    if status == GlobalShortcutsStatus::Declined {
+        actions.push(
+            button(tr!("action-try-again"))
+                .align(Align::Start, Align::Center)
+                .on_press(Message::RetryGlobalShortcuts)
+                .into(),
+        );
+    }
+    match actions.len() {
+        0 => None,
+        1 => actions.pop(),
+        _ => Some(wrap_box(actions).spacing(8.0).into()),
+    }
 }

@@ -205,6 +205,7 @@ impl Pulse {
             self.reorder.cancel();
             self.drop_state = DropState::Idle;
             self.preferences_open = false;
+            self.global_shortcuts_state.still_declined = false;
             self.pending_confirm = None;
             self.park_spectrum_immediately();
             self.persist_state_sync();
@@ -462,6 +463,9 @@ impl Pulse {
             Message::SetPreferencesOpen(open) => {
                 let changed = self.preferences_open != open;
                 self.preferences_open = open;
+                if !open {
+                    self.global_shortcuts_state.still_declined = false;
+                }
                 changed
             }
             Message::Activate(token) => self.activate(token),
