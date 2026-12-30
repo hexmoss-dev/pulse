@@ -269,6 +269,12 @@ impl MprisService {
         i64::try_from(self.shared.position_us.load(Ordering::Acquire)).unwrap_or(i64::MAX)
     }
 
+    /// Reads the latest MPRIS state snapshot published to D-Bus.
+    #[cfg(test)]
+    pub fn state(&self) -> MprisState {
+        self.shared.snapshot()
+    }
+
     /// Emits the MPRIS `Seeked` signal for `position`.
     pub fn notify_seeked(&self, position: Duration) {
         self.set_position(position);

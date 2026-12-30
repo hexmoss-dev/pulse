@@ -310,14 +310,8 @@ impl Pulse {
                     self.toggle_play_pause();
                     true
                 }
-                "previous" => {
-                    self.go_previous();
-                    true
-                }
-                "next" => {
-                    self.go_next(false);
-                    true
-                }
+                "previous" => self.go_previous(),
+                "next" => self.go_next(false),
                 "quit" => {
                     self.quit();
                     false
