@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.6.0
+Version:        0.6.1
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -148,6 +148,11 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.6.1-1
+- Add global shortcuts for timeline seeking and volume control with held-key repeat
+- Keep paused or stopped playback inactive on manual track switches and pause on active Play / Restart
+- Recapture application screenshots and build against meridian-toolkit and meridian-media 0.11.1
+
 * Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.6.0-1
 - Publish File, Playback, Playlist, and View menus to the global menu bar with Preferences in the application menu
 - Reconnect global shortcuts across portal restarts, display active triggers in Preferences, and use discrete playback transitions
