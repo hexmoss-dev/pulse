@@ -47,6 +47,7 @@ action-remove-selected = Remove
 action-move-up = Move Up
 action-move-down = Move Down
 action-configure-shortcuts = Configure Global Shortcuts
+action-try-again = Try Again
 
 menu-file = File
 menu-view = View
@@ -82,7 +83,7 @@ preferences-global-shortcuts = Global Shortcuts
 global-shortcuts-connecting = Checking for global shortcut support…
 global-shortcuts-ready = Control playback with keys that work in every app.
 global-shortcuts-fixed = Keys for playback are set in system settings.
-global-shortcuts-declined = Keys for playback were declined.
+global-shortcuts-declined = Global shortcuts were declined. Allow them in system settings, then try again.
 global-shortcuts-unavailable = Global shortcuts are not available on this system.
 global-shortcuts-not-set = Not Set
 global-shortcut-play = Play / Restart
@@ -109,6 +110,7 @@ toast-no-audio-found = No supported audio files found
 toast-cannot-open = Cannot play “{ $name }”: { $error }
 toast-cannot-choose = Cannot open file chooser: { $error }
 toast-cannot-configure-shortcuts = Cannot configure global shortcuts: { $error }
+toast-global-shortcuts-still-declined = Global shortcuts are still declined. Allow them in system settings first.
 toast-playlist-cleared = Playlist cleared
 toast-playlist-replaced = Playlist replaced
 

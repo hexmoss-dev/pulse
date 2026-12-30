@@ -481,7 +481,7 @@ async fn wait_request_response(
             RequestEvent::Response(Some(Err(_)))
             | RequestEvent::SessionClosed(Some(Err(_)))
             | RequestEvent::Owner(Some(Err(_)))
-            | RequestEvent::Command(Ok(Command::Configure { .. })) => {}
+            | RequestEvent::Command(Ok(Command::Configure { .. } | Command::RetryBind)) => {}
             RequestEvent::Response(None)
             | RequestEvent::SessionClosed(None)
             | RequestEvent::Owner(None)

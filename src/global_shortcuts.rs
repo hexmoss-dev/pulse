@@ -133,6 +133,8 @@ pub struct GlobalShortcutsState {
     pub status: GlobalShortcutsStatus,
     pub portal_version: u32,
     pub can_configure_shortcuts: bool,
+    pub retry_pending: bool,
+    pub still_declined: bool,
     pub shortcuts: Vec<BoundShortcut>,
 }
 
@@ -155,6 +157,7 @@ pub enum GlobalShortcutsEvent {
 
 enum Command {
     Configure { parent_window: String },
+    RetryBind,
     Shutdown,
 }
 
@@ -217,6 +220,11 @@ impl GlobalShortcutsService {
     pub fn configure(&self, parent_window: String) {
         let _ = self.commands.try_send(Command::Configure { parent_window });
     }
+
+    /// Manually re-runs `BindShortcuts` on the portal session.
+    pub fn retry_bind(&self) {
+        let _ = self.commands.try_send(Command::RetryBind);
+    }
 }
 
 impl Drop for GlobalShortcutsService {
@@ -235,9 +243,16 @@ struct PortalSession {
     session_closed: MessageStream,
 }
 
+enum OpenSessionOutcome {
+    Opened(Box<PortalSession>),
+    RetryNow,
+    Failed { failed_owner: Option<String> },
+    Shutdown,
+}
+
 enum ConnectOutcome {
     Ready(Box<PortalSession>),
-    Declined { owner: String },
+    Declined(Box<PortalSession>),
     RetryNow,
     Failed { failed_owner: Option<String> },
     Shutdown,
@@ -250,10 +265,23 @@ enum SessionEnd {
     SessionClosed,
 }
 
+struct DeclinedSession {
+    owner: String,
+    version: u32,
+    session: Option<PortalSession>,
+}
+
 enum DeclinedEnd {
-    Shutdown,
-    OwnerLost,
+    RetryOn(Box<PortalSession>),
+    RetryNew,
     OwnerReplaced,
+    WaitOwner(Option<String>),
+    Shutdown,
+}
+
+enum DeclinedStep {
+    Continue,
+    End(DeclinedEnd),
 }
 
 struct PortalLoop<'a> {
@@ -280,12 +308,12 @@ impl PortalLoop<'_> {
         }
     }
 
-    async fn connect(&self, owner_changes: &mut MessageStream) -> ConnectOutcome {
+    async fn open_session(&self, owner_changes: &mut MessageStream) -> OpenSessionOutcome {
         // Resolve the portal owner via Properties.Get first so Registry.Register
         // targets the exact bus instance that CreateSession will talk to.
         let Some((owner, version)) = probe_portal(self.bus, self.dest).await else {
             self.emit_unavailable();
-            return ConnectOutcome::Failed { failed_owner: None };
+            return OpenSessionOutcome::Failed { failed_owner: None };
         };
         if !is_sandboxed() {
             register_host_app(self.bus, &owner).await;
@@ -294,19 +322,19 @@ impl PortalLoop<'_> {
             SessionCreateOutcome::Created(handle) => handle,
             SessionCreateOutcome::OwnerReplaced => {
                 self.emit_unavailable();
-                return ConnectOutcome::RetryNow;
+                return OpenSessionOutcome::RetryNow;
             }
             SessionCreateOutcome::OwnerLost => {
                 self.emit_unavailable();
-                return ConnectOutcome::Failed { failed_owner: None };
+                return OpenSessionOutcome::Failed { failed_owner: None };
             }
             SessionCreateOutcome::Failed => {
                 self.emit_unavailable();
-                return ConnectOutcome::Failed {
+                return OpenSessionOutcome::Failed {
                     failed_owner: Some(owner),
                 };
             }
-            SessionCreateOutcome::Shutdown => return ConnectOutcome::Shutdown,
+            SessionCreateOutcome::Shutdown => return OpenSessionOutcome::Shutdown,
         };
         let (signal_stream, session_closed) =
             match subscribe_session_streams(self.bus, &owner, &handle).await {
@@ -315,19 +343,27 @@ impl PortalLoop<'_> {
                     tracing::warn!("GlobalShortcuts signal subscription failed: {error}");
                     close_session(self.bus, &owner, &handle).await;
                     self.emit_unavailable();
-                    return ConnectOutcome::Failed {
+                    return OpenSessionOutcome::Failed {
                         failed_owner: Some(owner),
                     };
                 }
             };
-        let session = PortalSession {
+        OpenSessionOutcome::Opened(Box::new(PortalSession {
             owner,
             version,
             handle,
             signal_stream,
             session_closed,
-        };
-        self.finish_bind(session, owner_changes).await
+        }))
+    }
+
+    async fn connect(&self, owner_changes: &mut MessageStream) -> ConnectOutcome {
+        match self.open_session(owner_changes).await {
+            OpenSessionOutcome::Opened(session) => self.finish_bind(*session, owner_changes).await,
+            OpenSessionOutcome::RetryNow => ConnectOutcome::RetryNow,
+            OpenSessionOutcome::Failed { failed_owner } => ConnectOutcome::Failed { failed_owner },
+            OpenSessionOutcome::Shutdown => ConnectOutcome::Shutdown,
+        }
     }
 
     async fn finish_bind(
@@ -351,13 +387,10 @@ impl PortalLoop<'_> {
                 ConnectOutcome::Ready(Box::new(session))
             }
             BindOutcome::Declined => {
-                close_session(self.bus, &session.owner, &session.handle).await;
                 (self.on_event)(GlobalShortcutsEvent::Declined {
                     portal_version: session.version,
                 });
-                ConnectOutcome::Declined {
-                    owner: session.owner,
-                }
+                ConnectOutcome::Declined(Box::new(session))
             }
             BindOutcome::OwnerReplaced => {
                 self.emit_unavailable();
@@ -424,9 +457,11 @@ impl PortalLoop<'_> {
                     Some(SessionEnd::Shutdown)
                 }
                 ActiveEvent::Command(Ok(Command::Configure { parent_window })) => {
-                    run_configure(self.bus, &mut session, &parent_window, self.on_event).await;
+                    run_configure(self.bus, &mut session, &parent_window, self.on_event, true)
+                        .await;
                     None
                 }
+                ActiveEvent::Command(Ok(Command::RetryBind)) => None,
             };
             if let Some(end) = ended {
                 return end;
@@ -458,33 +493,127 @@ impl PortalLoop<'_> {
         }
     }
 
-    async fn wait_after_declined(
+    async fn drive_declined(
         &self,
+        initial: PortalSession,
         owner_changes: &mut MessageStream,
-        declined_owner: &str,
     ) -> DeclinedEnd {
+        let mut state = DeclinedSession {
+            owner: initial.owner.clone(),
+            version: initial.version,
+            session: Some(initial),
+        };
         while !self.stop.load(Ordering::Acquire) {
-            match select_either(next_message(owner_changes), self.rx.recv()).await {
-                Either::Left(Some(Ok(msg))) => {
-                    match owner_transition(&msg, self.dest, declined_owner) {
-                        OwnerTransition::Unrelated => {}
-                        OwnerTransition::Lost => {
-                            self.emit_unavailable();
-                            return DeclinedEnd::OwnerLost;
-                        }
-                        OwnerTransition::Replaced => {
-                            self.emit_unavailable();
-                            return DeclinedEnd::OwnerReplaced;
-                        }
-                    }
+            let event = next_declined_event(state.session.as_mut(), owner_changes, self.rx).await;
+            if let DeclinedStep::End(end) =
+                self.step_declined(event, &mut state, owner_changes).await
+            {
+                return end;
+            }
+        }
+        self.close_if_open(&mut state.session).await;
+        DeclinedEnd::Shutdown
+    }
+
+    async fn close_if_open(&self, session: &mut Option<PortalSession>) {
+        if let Some(open) = session.take() {
+            close_session(self.bus, &open.owner, &open.handle).await;
+        }
+    }
+
+    async fn step_declined(
+        &self,
+        event: ActiveEvent,
+        state: &mut DeclinedSession,
+        owner_changes: &mut MessageStream,
+    ) -> DeclinedStep {
+        match event {
+            ActiveEvent::Signal(Some(Ok(_))) => DeclinedStep::Continue,
+            ActiveEvent::SessionClosed(Some(Ok(_))) => {
+                if let Some(closed) = state.session.take() {
+                    tracing::debug!(
+                        "GlobalShortcuts declined session {} closed by portal",
+                        closed.handle
+                    );
                 }
-                Either::Left(Some(Err(_))) | Either::Right(Ok(Command::Configure { .. })) => {}
-                Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => {
-                    return DeclinedEnd::Shutdown;
+                DeclinedStep::Continue
+            }
+            ActiveEvent::Owner(Some(Ok(msg))) => self.handle_declined_owner(&msg, &state.owner),
+            ActiveEvent::Signal(Some(Err(error)))
+            | ActiveEvent::SessionClosed(Some(Err(error)))
+            | ActiveEvent::Owner(Some(Err(error))) => {
+                tracing::debug!("GlobalShortcuts declined signal stream error: {error}");
+                DeclinedStep::Continue
+            }
+            ActiveEvent::Owner(None) => {
+                self.emit_unavailable();
+                DeclinedStep::End(DeclinedEnd::Shutdown)
+            }
+            ActiveEvent::Signal(None)
+            | ActiveEvent::SessionClosed(None)
+            | ActiveEvent::Command(Ok(Command::Shutdown) | Err(_)) => {
+                self.close_if_open(&mut state.session).await;
+                DeclinedStep::End(DeclinedEnd::Shutdown)
+            }
+            ActiveEvent::Command(Ok(Command::Configure { parent_window })) => {
+                self.handle_declined_configure(state, &parent_window, owner_changes)
+                    .await
+            }
+            ActiveEvent::Command(Ok(Command::RetryBind)) => {
+                DeclinedStep::End(match state.session.take() {
+                    Some(open) => DeclinedEnd::RetryOn(Box::new(open)),
+                    None => DeclinedEnd::RetryNew,
+                })
+            }
+        }
+    }
+
+    fn handle_declined_owner(&self, msg: &Message, owner: &str) -> DeclinedStep {
+        match self.handle_owner_change(msg, owner) {
+            None => DeclinedStep::Continue,
+            Some(SessionEnd::OwnerLost) => DeclinedStep::End(DeclinedEnd::WaitOwner(None)),
+            Some(SessionEnd::OwnerReplaced) => DeclinedStep::End(DeclinedEnd::OwnerReplaced),
+            Some(SessionEnd::Shutdown | SessionEnd::SessionClosed) => {
+                DeclinedStep::End(DeclinedEnd::Shutdown)
+            }
+        }
+    }
+
+    async fn handle_declined_configure(
+        &self,
+        state: &mut DeclinedSession,
+        parent_window: &str,
+        owner_changes: &mut MessageStream,
+    ) -> DeclinedStep {
+        if state.version < CONFIGURE_MIN_VERSION {
+            tracing::debug!(
+                "ConfigureShortcuts skipped: portal version {} < {CONFIGURE_MIN_VERSION}",
+                state.version
+            );
+            return DeclinedStep::Continue;
+        }
+        if state.session.is_none() {
+            match self.open_session(owner_changes).await {
+                OpenSessionOutcome::Opened(reopened) => {
+                    state.owner.clone_from(&reopened.owner);
+                    state.version = reopened.version;
+                    state.session = Some(*reopened);
+                }
+                OpenSessionOutcome::RetryNow => {
+                    return DeclinedStep::End(DeclinedEnd::OwnerReplaced);
+                }
+                OpenSessionOutcome::Failed { failed_owner } => {
+                    return DeclinedStep::End(DeclinedEnd::WaitOwner(failed_owner));
+                }
+                OpenSessionOutcome::Shutdown => {
+                    return DeclinedStep::End(DeclinedEnd::Shutdown);
                 }
             }
         }
-        DeclinedEnd::Shutdown
+        if let Some(open) = state.session.as_mut() {
+            run_configure(self.bus, open, parent_window, self.on_event, false).await;
+        }
+        DeclinedStep::Continue
     }
 
     async fn wait_for_portal_owner(
@@ -499,23 +628,42 @@ impl PortalLoop<'_> {
                         return true;
                     }
                 }
-                Either::Left(Some(Err(_))) | Either::Right(Ok(Command::Configure { .. })) => {}
+                Either::Left(Some(Err(_)))
+                | Either::Right(Ok(Command::Configure { .. } | Command::RetryBind)) => {}
                 Either::Left(None) | Either::Right(Ok(Command::Shutdown) | Err(_)) => return false,
             }
         }
         false
     }
+
     async fn run_cycle(&self, owner_changes: &mut MessageStream) -> CycleAction {
-        match self.connect(owner_changes).await {
-            ConnectOutcome::Ready(session) => {
-                self.finish_active_session(*session, owner_changes).await
+        let mut outcome = self.connect(owner_changes).await;
+        loop {
+            match outcome {
+                ConnectOutcome::Ready(session) => {
+                    return self.finish_active_session(*session, owner_changes).await;
+                }
+                ConnectOutcome::Declined(session) => {
+                    match self.drive_declined(*session, owner_changes).await {
+                        DeclinedEnd::RetryOn(open) => {
+                            outcome = self.finish_bind(*open, owner_changes).await;
+                        }
+                        DeclinedEnd::RetryNew => {
+                            outcome = self.connect(owner_changes).await;
+                        }
+                        DeclinedEnd::OwnerReplaced => return CycleAction::RetryNow,
+                        DeclinedEnd::WaitOwner(failed_owner) => {
+                            return CycleAction::WaitOwner(failed_owner);
+                        }
+                        DeclinedEnd::Shutdown => return CycleAction::Shutdown,
+                    }
+                }
+                ConnectOutcome::RetryNow => return CycleAction::RetryNow,
+                ConnectOutcome::Failed { failed_owner } => {
+                    return CycleAction::WaitOwner(failed_owner);
+                }
+                ConnectOutcome::Shutdown => return CycleAction::Shutdown,
             }
-            ConnectOutcome::Declined { owner } => {
-                self.finish_declined_session(&owner, owner_changes).await
-            }
-            ConnectOutcome::RetryNow => CycleAction::RetryNow,
-            ConnectOutcome::Failed { failed_owner } => CycleAction::WaitOwner(failed_owner),
-            ConnectOutcome::Shutdown => CycleAction::Shutdown,
         }
     }
 
@@ -528,21 +676,6 @@ impl PortalLoop<'_> {
             SessionEnd::Shutdown => CycleAction::Shutdown,
             SessionEnd::OwnerReplaced => CycleAction::RetryNow,
             SessionEnd::OwnerLost | SessionEnd::SessionClosed => CycleAction::WaitOwner(None),
-        }
-    }
-
-    async fn finish_declined_session(
-        &self,
-        declined_owner: &str,
-        owner_changes: &mut MessageStream,
-    ) -> CycleAction {
-        match self
-            .wait_after_declined(owner_changes, declined_owner)
-            .await
-        {
-            DeclinedEnd::Shutdown => CycleAction::Shutdown,
-            DeclinedEnd::OwnerReplaced => CycleAction::RetryNow,
-            DeclinedEnd::OwnerLost => CycleAction::WaitOwner(None),
         }
     }
 }
@@ -616,11 +749,26 @@ async fn next_active_event(
     }
 }
 
+async fn next_declined_event(
+    session: Option<&mut PortalSession>,
+    owner_changes: &mut MessageStream,
+    rx: &async_channel::Receiver<Command>,
+) -> ActiveEvent {
+    if let Some(open) = session {
+        return next_active_event(open, owner_changes, rx).await;
+    }
+    match select_either(next_message(owner_changes), rx.recv()).await {
+        Either::Left(msg) => ActiveEvent::Owner(msg),
+        Either::Right(cmd) => ActiveEvent::Command(cmd),
+    }
+}
+
 async fn run_configure(
     bus: &Connection,
     session: &mut PortalSession,
     parent_window: &str,
     on_event: &Arc<dyn Fn(GlobalShortcutsEvent) + Send + Sync>,
+    dispatch_signals: bool,
 ) {
     if session.version < CONFIGURE_MIN_VERSION {
         tracing::debug!(
@@ -634,7 +782,7 @@ async fn run_configure(
         configure_shortcuts(bus, &session.owner, &session.handle, parent_window),
         &mut session.signal_stream,
         |item| {
-            if let Ok(msg) = item {
+            if dispatch_signals && let Ok(msg) = item {
                 push_bounded(&mut queued, msg);
             }
         },

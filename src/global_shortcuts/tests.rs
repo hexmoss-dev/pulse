@@ -3,7 +3,11 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -138,6 +142,7 @@ struct RecordedCalls {
     registered_before_portal_call: bool,
     portal_method_called: bool,
     bound_shortcuts: Vec<(String, HashMap<String, OwnedVariant>)>,
+    bind_sessions: Vec<String>,
     configure_calls: Vec<(String, String)>,
     session_closed: bool,
     session_path: Option<String>,
@@ -172,7 +177,7 @@ impl MockRegistry {
 
 struct MockPortal {
     version: u32,
-    bind_response_code: u32,
+    bind_response_code: Arc<AtomicU32>,
     hold_create_response: bool,
     custom_request_path: Option<String>,
     configure_fails: bool,
@@ -270,21 +275,25 @@ impl MockPortal {
         parent_window: String,
         options: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<OwnedObjectPath> {
-        let _ = (session_handle, parent_window);
+        let _ = parent_window;
         let sender = sanitized_sender(&header);
         let handle_token =
             option_str(&options, "handle_token").unwrap_or_else(|| "bind".to_owned());
         let req_path = format!("{PORTAL_PATH}/request/{sender}/{handle_token}");
-        self.recorded.lock().unwrap().bound_shortcuts = shortcuts
-            .iter()
-            .map(|(id, map)| {
-                let cloned: HashMap<String, OwnedVariant> = map
-                    .iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.try_clone().ok()?)))
-                    .collect();
-                (id.clone(), cloned)
-            })
-            .collect();
+        {
+            let mut guard = self.recorded.lock().unwrap();
+            guard.bind_sessions.push(session_handle.to_string());
+            guard.bound_shortcuts = shortcuts
+                .iter()
+                .map(|(id, map)| {
+                    let cloned: HashMap<String, OwnedVariant> = map
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.try_clone().ok()?)))
+                        .collect();
+                    (id.clone(), cloned)
+                })
+                .collect();
+        }
 
         let described: Vec<(String, HashMap<String, Variant<'static>>)> = shortcuts
             .iter()
@@ -300,7 +309,7 @@ impl MockPortal {
             })
             .collect();
 
-        let code = self.bind_response_code;
+        let code = self.bind_response_code.load(Ordering::Acquire);
         let bus = self.bus.clone();
         let req_for_signal = req_path.clone();
         meridian_loop::bus::spawn(async move {
@@ -416,7 +425,7 @@ fn start_custom_mock_portal(
                 PORTAL_PATH,
                 MockPortal {
                     version,
-                    bind_response_code: 0,
+                    bind_response_code: Arc::new(AtomicU32::new(0)),
                     hold_create_response,
                     custom_request_path,
                     configure_fails: false,
@@ -786,7 +795,7 @@ fn configure_shortcuts_failure_emits_configure_failed_event() {
                 PORTAL_PATH,
                 MockPortal {
                     version: 2,
-                    bind_response_code: 0,
+                    bind_response_code: Arc::new(AtomicU32::new(0)),
                     hold_create_response: false,
                     custom_request_path: None,
                     configure_fails: true,
@@ -851,7 +860,7 @@ fn activatable_portal_service_helper() {
                 PORTAL_PATH,
                 MockPortal {
                     version: 2,
-                    bind_response_code: 0,
+                    bind_response_code: Arc::new(AtomicU32::new(0)),
                     hold_create_response: false,
                     custom_request_path: None,
                     configure_fails: false,
@@ -937,7 +946,7 @@ fn start_registry_mock_portal(
                 PORTAL_PATH,
                 MockPortal {
                     version: 2,
-                    bind_response_code: 0,
+                    bind_response_code: Arc::new(AtomicU32::new(0)),
                     hold_create_response: false,
                     custom_request_path: None,
                     configure_fails: false,
@@ -1179,26 +1188,27 @@ fn session_closed_signal_emits_unavailable() {
     drop(service);
 }
 
-#[test]
-fn declined_bind_closes_portal_session() {
-    let daemon = PrivateBus::start();
-    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
-    let (tx, rx) = mpsc::channel();
-    let (_server_bus, client_bus) = zbus::block_on(async {
+fn start_declining_mock_portal(
+    daemon: &PrivateBus,
+    version: u32,
+    recorded: &Arc<Mutex<RecordedCalls>>,
+) -> (Connection, Connection, Arc<AtomicU32>) {
+    let bind_code = Arc::new(AtomicU32::new(1));
+    let (server_bus, client_bus) = zbus::block_on(async {
         let server_bus = daemon.connect().await;
         server_bus
             .object_server()
             .at(
                 PORTAL_PATH,
                 MockPortal {
-                    version: 2,
-                    bind_response_code: 1,
+                    version,
+                    bind_response_code: Arc::clone(&bind_code),
                     hold_create_response: false,
                     custom_request_path: None,
                     configure_fails: false,
                     require_registered_app_id: false,
                     bus: server_bus.clone(),
-                    recorded: Arc::clone(&recorded),
+                    recorded: Arc::clone(recorded),
                 },
             )
             .await
@@ -1210,7 +1220,36 @@ fn declined_bind_closes_portal_session() {
         let client_bus = daemon.connect().await;
         (server_bus, client_bus)
     });
+    (server_bus, client_bus, bind_code)
+}
 
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    pred()
+}
+
+struct DeclinedHarness {
+    daemon: PrivateBus,
+    server_bus: Connection,
+    service: GlobalShortcutsService,
+    rx: mpsc::Receiver<GlobalShortcutsEvent>,
+    recorded: Arc<Mutex<RecordedCalls>>,
+    bind_code: Arc<AtomicU32>,
+    session_path: String,
+}
+
+fn start_declined_service(version: u32) -> DeclinedHarness {
+    let daemon = PrivateBus::start();
+    let recorded = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (tx, rx) = mpsc::channel();
+    let (server_bus, client_bus, bind_code) =
+        start_declining_mock_portal(&daemon, version, &recorded);
     let service = GlobalShortcutsService::start_on_connection(
         client_bus,
         MOCK_DEST.to_owned(),
@@ -1218,20 +1257,232 @@ fn declined_bind_closes_portal_session() {
             let _ = tx.send(event);
         },
     );
-
     assert_eq!(
-        rx.recv_timeout(WAIT).expect("Declined event"),
+        rx.recv_timeout(WAIT).expect("initial Declined"),
+        GlobalShortcutsEvent::Declined {
+            portal_version: version,
+        }
+    );
+    let session_path = recorded
+        .lock()
+        .unwrap()
+        .session_path
+        .clone()
+        .expect("session path recorded");
+    DeclinedHarness {
+        daemon,
+        server_bus,
+        service,
+        rx,
+        recorded,
+        bind_code,
+        session_path,
+    }
+}
+
+fn emit_session_closed(server_bus: &Connection, session_path: &str) {
+    zbus::block_on(async {
+        let details: HashMap<&str, Variant<'_>> = HashMap::new();
+        server_bus
+            .emit_signal(
+                None::<&str>,
+                session_path,
+                SESSION_IFACE,
+                "Closed",
+                &(details,),
+            )
+            .await
+            .expect("emit Session.Closed");
+    });
+}
+
+#[test]
+fn declined_session_stays_open_handles_configure_and_closes_on_drop() {
+    let h = start_declined_service(2);
+    assert!(
+        !h.recorded.lock().unwrap().session_closed,
+        "declined BindShortcuts must keep the portal session open"
+    );
+
+    h.service.configure("wayland:declined-handle".to_owned());
+    assert!(
+        wait_until(WAIT, || !h
+            .recorded
+            .lock()
+            .unwrap()
+            .configure_calls
+            .is_empty()),
+        "ConfigureShortcuts must run on an open declined session"
+    );
+    assert_eq!(
+        h.recorded.lock().unwrap().configure_calls,
+        vec![(h.session_path.clone(), "wayland:declined-handle".to_owned())]
+    );
+    assert!(!h.recorded.lock().unwrap().session_closed);
+
+    drop(h.service);
+    assert!(
+        wait_until(WAIT, || h.recorded.lock().unwrap().session_closed),
+        "dropping service must close the open declined session"
+    );
+}
+
+#[test]
+fn declined_retry_bind_succeeds_after_denial_cleared_without_auto_retry() {
+    let h = start_declined_service(2);
+
+    // Flipping the portal to allow must not trigger an automatic retry while declined.
+    h.bind_code.store(0, Ordering::Release);
+    assert!(
+        h.rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "must not auto-retry BindShortcuts while declined"
+    );
+    assert_eq!(h.recorded.lock().unwrap().bind_sessions.len(), 1);
+
+    h.service.retry_bind();
+    assert!(matches!(
+        h.rx.recv_timeout(WAIT).expect("Ready after retry_bind"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            shortcuts
+        } if shortcuts.len() == 10
+    ));
+    assert_eq!(
+        h.recorded.lock().unwrap().bind_sessions,
+        vec![h.session_path.clone(), h.session_path.clone()]
+    );
+
+    emit_v2_test_signals(&h.server_bus, &h.session_path);
+    assert_eq!(
+        h.rx.recv_timeout(WAIT).expect("Activated after recovery"),
+        GlobalShortcutsEvent::Activated(ShortcutAction::StopAfterCurrent)
+    );
+}
+
+#[test]
+fn declined_retry_bind_stays_declined_when_still_refused() {
+    let h = start_declined_service(2);
+
+    h.service.retry_bind();
+    assert_eq!(
+        h.rx.recv_timeout(WAIT).expect("second Declined"),
         GlobalShortcutsEvent::Declined { portal_version: 2 }
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    while !recorded.lock().unwrap().session_closed && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    assert!(
-        recorded.lock().unwrap().session_closed,
-        "declined BindShortcuts must close its unusable portal session"
+    assert_eq!(
+        h.recorded.lock().unwrap().bind_sessions,
+        vec![h.session_path.clone(), h.session_path.clone()]
     );
-    drop(service);
+    assert!(!h.recorded.lock().unwrap().session_closed);
+
+    h.service.configure("wayland:after-refusal".to_owned());
+    assert!(wait_until(WAIT, || !h
+        .recorded
+        .lock()
+        .unwrap()
+        .configure_calls
+        .is_empty()));
+    assert_eq!(
+        h.recorded.lock().unwrap().configure_calls,
+        vec![(h.session_path.clone(), "wayland:after-refusal".to_owned())]
+    );
+}
+
+#[test]
+fn declined_session_closed_by_portal_reopens_on_configure_and_retry_bind() {
+    let h = start_declined_service(2);
+    emit_session_closed(&h.server_bus, &h.session_path);
+    assert!(h.rx.recv_timeout(Duration::from_millis(120)).is_err());
+
+    h.service.configure("wayland:reopened".to_owned());
+    assert!(wait_until(WAIT, || !h
+        .recorded
+        .lock()
+        .unwrap()
+        .configure_calls
+        .is_empty()));
+    let reopened = h
+        .recorded
+        .lock()
+        .unwrap()
+        .session_path
+        .clone()
+        .expect("reopened session path");
+    assert_ne!(reopened, h.session_path);
+    assert_eq!(
+        h.recorded.lock().unwrap().configure_calls,
+        vec![(reopened.clone(), "wayland:reopened".to_owned())]
+    );
+
+    h.bind_code.store(0, Ordering::Release);
+    h.service.retry_bind();
+    assert!(matches!(
+        h.rx.recv_timeout(WAIT).expect("Ready after reopened retry"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+    assert_eq!(
+        h.recorded.lock().unwrap().bind_sessions,
+        vec![h.session_path.clone(), reopened]
+    );
+}
+
+#[test]
+fn declined_session_closed_direct_retry_creates_new_session_and_portal_restart_reconnects() {
+    // Direct RetryBind after Session.Closed creates a fresh session and binds it.
+    let h = start_declined_service(2);
+    emit_session_closed(&h.server_bus, &h.session_path);
+    assert!(h.rx.recv_timeout(Duration::from_millis(120)).is_err());
+    h.bind_code.store(0, Ordering::Release);
+    h.service.retry_bind();
+    assert!(matches!(
+        h.rx.recv_timeout(WAIT).expect("Ready from fresh session"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+    let binds = h.recorded.lock().unwrap().bind_sessions.clone();
+    assert_eq!(binds.len(), 2);
+    assert_ne!(binds[0], binds[1]);
+
+    // Portal exit and restart while declined emits Unavailable and reconnects to the new owner.
+    let h2 = start_declined_service(2);
+    zbus::block_on(h2.server_bus.close()).expect("close declined portal");
+    assert_eq!(
+        h2.rx
+            .recv_timeout(WAIT)
+            .expect("Unavailable on portal exit"),
+        GlobalShortcutsEvent::Unavailable
+    );
+    let recorded_new = Arc::new(Mutex::new(RecordedCalls::default()));
+    let (_new_server, _extra) = start_mock_portal(&h2.daemon, 2, &recorded_new);
+    assert!(matches!(
+        h2.rx
+            .recv_timeout(WAIT)
+            .expect("Ready after portal restart"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn declined_v1_portal_skips_configure_and_recovers_on_retry_bind() {
+    let h = start_declined_service(1);
+    h.service.configure("wayland:v1-ignored".to_owned());
+    h.bind_code.store(0, Ordering::Release);
+    h.service.retry_bind();
+    assert!(matches!(
+        h.rx.recv_timeout(WAIT).expect("Ready on v1 retry_bind"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 1,
+            ..
+        }
+    ));
+    assert_eq!(h.recorded.lock().unwrap().configure_calls, Vec::new());
 }
 
 #[derive(Default)]
@@ -1243,6 +1494,7 @@ struct ImplRecorded {
 }
 
 struct MockImplPortal {
+    bind_response_code: Arc<AtomicU32>,
     recorded: Arc<Mutex<ImplRecorded>>,
 }
 
@@ -1285,6 +1537,10 @@ impl MockImplPortal {
         options: HashMap<String, OwnedVariant>,
     ) -> (u32, HashMap<String, Variant<'static>>) {
         let _ = (handle, session_handle, parent_window, options);
+        let code = self.bind_response_code.load(Ordering::Acquire);
+        if code != 0 {
+            return (code, HashMap::new());
+        }
         self.recorded.lock().unwrap().bound_shortcuts = shortcuts
             .iter()
             .map(|(id, map)| {
@@ -1385,10 +1641,15 @@ struct RealXdpHarness {
     _xdp: ChildGuard,
     backend_bus: Connection,
     client_bus: Connection,
+    bind_response_code: Arc<AtomicU32>,
     recorded: Arc<Mutex<ImplRecorded>>,
 }
 
 fn start_real_xdg_desktop_portal() -> Option<RealXdpHarness> {
+    start_real_xdg_desktop_portal_with_bind_code(0)
+}
+
+fn start_real_xdg_desktop_portal_with_bind_code(initial_bind_code: u32) -> Option<RealXdpHarness> {
     use std::os::unix::fs::PermissionsExt;
 
     const XDP_BIN: &str = "/usr/libexec/xdg-desktop-portal";
@@ -1426,6 +1687,7 @@ fn start_real_xdg_desktop_portal() -> Option<RealXdpHarness> {
     fs::set_permissions(&pulse_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
     let daemon = PrivateBus::start();
+    let bind_response_code = Arc::new(AtomicU32::new(initial_bind_code));
     let recorded = Arc::new(Mutex::new(ImplRecorded::default()));
     let (backend_bus, client_bus) = zbus::block_on(async {
         let backend = daemon.connect().await;
@@ -1434,6 +1696,7 @@ fn start_real_xdg_desktop_portal() -> Option<RealXdpHarness> {
             .at(
                 PORTAL_PATH,
                 MockImplPortal {
+                    bind_response_code: Arc::clone(&bind_response_code),
                     recorded: Arc::clone(&recorded),
                 },
             )
@@ -1482,6 +1745,7 @@ fn start_real_xdg_desktop_portal() -> Option<RealXdpHarness> {
         _xdp: xdp,
         backend_bus,
         client_bus,
+        bind_response_code,
         recorded,
     })
 }
@@ -1631,6 +1895,72 @@ fn real_xdg_desktop_portal_binds_activates_and_configures() {
     assert_eq!(
         harness.recorded.lock().unwrap().configure_calls,
         vec![(session_path, "wayland:xdp-handle".to_owned())]
+    );
+    drop(service);
+}
+
+#[test]
+fn real_xdg_desktop_portal_declined_configures_and_recovers_on_retry_bind() {
+    let Some(harness) = start_real_xdg_desktop_portal_with_bind_code(1) else {
+        return;
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let service = GlobalShortcutsService::start_on_connection(
+        harness.client_bus.clone(),
+        PORTAL_DEST.to_owned(),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    );
+
+    assert_eq!(
+        rx.recv_timeout(WAIT)
+            .expect("Declined from real xdg-desktop-portal"),
+        GlobalShortcutsEvent::Declined { portal_version: 2 }
+    );
+    let session_path = harness
+        .recorded
+        .lock()
+        .unwrap()
+        .session_path
+        .clone()
+        .expect("impl session path");
+
+    service.configure("wayland:xdp-declined".to_owned());
+    assert!(wait_until(WAIT, || !harness
+        .recorded
+        .lock()
+        .unwrap()
+        .configure_calls
+        .is_empty()));
+    assert_eq!(
+        harness.recorded.lock().unwrap().configure_calls,
+        vec![(session_path.clone(), "wayland:xdp-declined".to_owned())]
+    );
+
+    harness.bind_response_code.store(0, Ordering::Release);
+    service.retry_bind();
+    assert!(matches!(
+        rx.recv_timeout(WAIT)
+            .expect("Ready from real xdg-desktop-portal after retry_bind"),
+        GlobalShortcutsEvent::Ready {
+            portal_version: 2,
+            shortcuts
+        } if shortcuts.len() == 10
+    ));
+    let current_session = harness
+        .recorded
+        .lock()
+        .unwrap()
+        .session_path
+        .clone()
+        .expect("impl session path after retry");
+    emit_real_xdp_signals(&harness.backend_bus, &current_session);
+    assert_eq!(
+        rx.recv_timeout(WAIT)
+            .expect("Activated via xdp after retry"),
+        GlobalShortcutsEvent::Activated(ShortcutAction::Play)
     );
     drop(service);
 }

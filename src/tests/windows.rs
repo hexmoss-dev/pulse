@@ -307,10 +307,24 @@ fn preferences_set_open_mode_keep_in_background_and_global_shortcuts() {
         shortcuts: Vec::new(),
     }));
     assert!(!driver.shows("Configure Global Shortcuts"));
+    assert!(!driver.shows("Try Again"));
     assert!(driver.shows("Keys for playback are set in system settings."));
+
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
+        portal_version: 2,
+    }));
+    assert!(driver.shows("Configure Global Shortcuts"));
+    assert!(driver.shows("Try Again"));
+
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
+        portal_version: 1,
+    }));
+    assert!(!driver.shows("Configure Global Shortcuts"));
+    assert!(driver.shows("Try Again"));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Unavailable));
     assert!(!driver.shows("Configure Global Shortcuts"));
+    assert!(!driver.shows("Try Again"));
     assert!(driver.shows("Global shortcuts are not available on this system."));
 
     driver.shortcut("Escape");

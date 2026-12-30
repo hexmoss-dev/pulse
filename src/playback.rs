@@ -531,6 +531,8 @@ impl Pulse {
                     status: GlobalShortcutsStatus::Ready,
                     portal_version,
                     can_configure_shortcuts: portal_version >= 2,
+                    retry_pending: false,
+                    still_declined: false,
                     shortcuts,
                 };
                 true
@@ -541,12 +543,20 @@ impl Pulse {
             }
             GlobalShortcutsEvent::Declined { portal_version } => {
                 self.cancel_held_shortcut(true);
+                let retry_pending = std::mem::take(&mut self.global_shortcuts_state.retry_pending);
+                let still_declined = retry_pending && self.preferences_open;
                 self.global_shortcuts_state = GlobalShortcutsState {
                     status: GlobalShortcutsStatus::Declined,
                     portal_version,
-                    can_configure_shortcuts: false,
+                    can_configure_shortcuts: portal_version >= 2,
+                    retry_pending: false,
+                    still_declined,
                     shortcuts: Vec::new(),
                 };
+                if retry_pending && !self.preferences_open {
+                    self.undo_toast = None;
+                    self.show_toast(tr!("toast-global-shortcuts-still-declined"));
+                }
                 true
             }
             GlobalShortcutsEvent::Unavailable => {
@@ -555,6 +565,8 @@ impl Pulse {
                     status: GlobalShortcutsStatus::Unavailable,
                     portal_version: 0,
                     can_configure_shortcuts: false,
+                    retry_pending: false,
+                    still_declined: false,
                     shortcuts: Vec::new(),
                 };
                 true
