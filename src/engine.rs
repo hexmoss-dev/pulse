@@ -372,18 +372,47 @@ fn run_worker(
                 Err(_) => break,
             }
         };
+        let mut pending_seek = None;
         if let Some(cmd) = first
-            && !dispatch_command(&mut state, shared, cmd, on_event)
+            && !handle_or_defer_seek(&mut state, shared, cmd, &mut pending_seek, on_event)
         {
             break;
         }
         while let Ok(cmd) = rx.try_recv() {
-            if !dispatch_command(&mut state, shared, cmd, on_event) {
+            if !handle_or_defer_seek(&mut state, shared, cmd, &mut pending_seek, on_event) {
                 return;
             }
         }
+        if let Some(position) = pending_seek {
+            seek_track(&mut state, shared, position);
+        }
         if state.playing {
             pump_audio(&mut state, shared, on_event);
+        }
+    }
+}
+
+fn handle_or_defer_seek(
+    state: &mut WorkerState,
+    shared: &EngineShared,
+    cmd: EngineCommand,
+    pending_seek: &mut Option<Duration>,
+    on_event: &impl Fn(EngineEvent),
+) -> bool {
+    match cmd {
+        EngineCommand::Seek(position) => {
+            *pending_seek = Some(position);
+            true
+        }
+        EngineCommand::Load { .. } | EngineCommand::Stop | EngineCommand::Shutdown => {
+            *pending_seek = None;
+            dispatch_command(state, shared, cmd, on_event)
+        }
+        other => {
+            if let Some(position) = pending_seek.take() {
+                seek_track(state, shared, position);
+            }
+            dispatch_command(state, shared, other, on_event)
         }
     }
 }

@@ -26,7 +26,7 @@ use crate::tr;
 
 const CONFIGURE_MIN_VERSION: u32 = 2;
 
-/// Discrete global shortcut actions exposed to the desktop portal.
+/// Discrete and repeatable global shortcut actions exposed to the desktop portal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShortcutAction {
     Previous,
@@ -35,16 +35,24 @@ pub enum ShortcutAction {
     Stop,
     Next,
     StopAfterCurrent,
+    SeekForward,
+    SeekBackward,
+    VolumeUp,
+    VolumeDown,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 10] = [
         Self::Previous,
         Self::Play,
         Self::Pause,
         Self::Stop,
         Self::Next,
         Self::StopAfterCurrent,
+        Self::SeekForward,
+        Self::SeekBackward,
+        Self::VolumeUp,
+        Self::VolumeDown,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -55,6 +63,10 @@ impl ShortcutAction {
             Self::Stop => "stop",
             Self::Next => "next",
             Self::StopAfterCurrent => "stop-after-current",
+            Self::SeekForward => "seek-forward",
+            Self::SeekBackward => "seek-backward",
+            Self::VolumeUp => "volume-up",
+            Self::VolumeDown => "volume-down",
         }
     }
 
@@ -66,6 +78,10 @@ impl ShortcutAction {
             "stop" => Some(Self::Stop),
             "next" => Some(Self::Next),
             "stop-after-current" => Some(Self::StopAfterCurrent),
+            "seek-forward" => Some(Self::SeekForward),
+            "seek-backward" => Some(Self::SeekBackward),
+            "volume-up" => Some(Self::VolumeUp),
+            "volume-down" => Some(Self::VolumeDown),
             _ => None,
         }
     }
@@ -78,7 +94,18 @@ impl ShortcutAction {
             Self::Stop => tr!("action-stop"),
             Self::Next => tr!("action-next"),
             Self::StopAfterCurrent => tr!("action-stop-after-current"),
+            Self::SeekForward => tr!("shortcut-seek-forward"),
+            Self::SeekBackward => tr!("shortcut-seek-backward"),
+            Self::VolumeUp => tr!("shortcut-volume-up"),
+            Self::VolumeDown => tr!("shortcut-volume-down"),
         }
+    }
+
+    pub const fn is_repeatable(self) -> bool {
+        matches!(
+            self,
+            Self::SeekForward | Self::SeekBackward | Self::VolumeUp | Self::VolumeDown
+        )
     }
 }
 
