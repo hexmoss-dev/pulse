@@ -98,3 +98,53 @@ fn push_chunk_discards_trailing_subframe_remnant_at_eof() {
         "trailing partial frame at EOF must clear so TrackEnded can fire"
     );
 }
+
+#[test]
+fn handle_or_defer_seek_coalesces_consecutive_seeks_and_clears_on_stop() {
+    let mut state = WorkerState::new();
+    let shared = EngineShared::new();
+    let mut pending = None;
+
+    assert!(handle_or_defer_seek(
+        &mut state,
+        &shared,
+        EngineCommand::Seek(Duration::from_secs(2)),
+        &mut pending,
+        &|_| {}
+    ));
+    assert!(handle_or_defer_seek(
+        &mut state,
+        &shared,
+        EngineCommand::Seek(Duration::from_secs(6)),
+        &mut pending,
+        &|_| {}
+    ));
+    assert_eq!(pending, Some(Duration::from_secs(6)));
+
+    // Pause flushes any pending seek before changing state.
+    assert!(handle_or_defer_seek(
+        &mut state,
+        &shared,
+        EngineCommand::Pause,
+        &mut pending,
+        &|_| {}
+    ));
+    assert_eq!(pending, None);
+
+    // Stop discards an unapplied seek.
+    assert!(handle_or_defer_seek(
+        &mut state,
+        &shared,
+        EngineCommand::Seek(Duration::from_secs(4)),
+        &mut pending,
+        &|_| {}
+    ));
+    assert!(handle_or_defer_seek(
+        &mut state,
+        &shared,
+        EngineCommand::Stop,
+        &mut pending,
+        &|_| {}
+    ));
+    assert_eq!(pending, None);
+}

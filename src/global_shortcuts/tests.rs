@@ -451,7 +451,11 @@ fn assert_empty_default_triggers(recorded: &Arc<Mutex<RecordedCalls>>) -> String
             "pause",
             "stop",
             "next",
-            "stop-after-current"
+            "stop-after-current",
+            "seek-forward",
+            "seek-backward",
+            "volume-up",
+            "volume-down",
         ]
     );
     let descriptions: Vec<String> = guard
@@ -468,6 +472,10 @@ fn assert_empty_default_triggers(recorded: &Arc<Mutex<RecordedCalls>>) -> String
             "Stop",
             "Next Track",
             "Stop After Current Track",
+            "Seek Forward",
+            "Seek Backward",
+            "Volume Up",
+            "Volume Down",
         ]
     );
     for (id, props) in &guard.bound_shortcuts {
@@ -539,7 +547,7 @@ fn v2_portal_binds_empty_defaults_dispatches_signals_and_configures() {
         GlobalShortcutsEvent::Ready {
             portal_version: 2,
             shortcuts
-        } if shortcuts.len() == 6
+        } if shortcuts.len() == 10
     ));
 
     let session_path = assert_empty_default_triggers(&recorded);
@@ -1555,7 +1563,7 @@ fn real_xdg_desktop_portal_binds_activates_and_configures() {
         panic!("expected Ready from real xdg-desktop-portal, got {ready:?}");
     };
     assert_eq!(portal_version, 2);
-    assert_eq!(shortcuts.len(), 6);
+    assert_eq!(shortcuts.len(), 10);
     assert!(
         shortcuts
             .iter()
@@ -1579,7 +1587,11 @@ fn real_xdg_desktop_portal_binds_activates_and_configures() {
                 "pause",
                 "stop",
                 "next",
-                "stop-after-current"
+                "stop-after-current",
+                "seek-forward",
+                "seek-backward",
+                "volume-up",
+                "volume-down",
             ]
         );
         for (id, props) in &guard.bound_shortcuts {

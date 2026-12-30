@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use meridian_toolkit::{settings::Settings, testing::AppDriver};
 
@@ -641,12 +641,36 @@ fn global_shortcut_play_handles_playing_paused_stopped_and_empty_queue() {
         d.with(|p| p.queue.len() == 2 && p.current_waveform_bins().is_some())
     });
 
-    // Playing at 0:03 -> Play restarts current track from 0:00 while remaining Playing.
+    // Playing at 0:03 -> Play pauses at 0:03 without resetting position.
     driver.send(Message::Scrub(0.5, false));
+    assert_eq!(driver.with(Pulse::current_position), Duration::from_secs(3));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(
+        driver.with(|p| p.last_position),
+        Duration::from_secs(3),
+        "Play while playing must pause at the current position"
+    );
+
+    // Paused at 0:03 -> Pause resumes from 0:03.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Pause,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
     assert_eq!(
         driver.with(Pulse::current_position),
-        std::time::Duration::from_secs(3)
+        Duration::from_secs(3),
+        "Pause after Play-pause must resume from paused position"
     );
+
+    // Paused at 0:03 -> Play starts current track from 0:00.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::Play,
+    )));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
         ShortcutAction::Play,
     )));
@@ -654,33 +678,12 @@ fn global_shortcut_play_handles_playing_paused_stopped_and_empty_queue() {
     assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
     assert_eq!(
         driver.with(|p| p.last_position),
-        std::time::Duration::ZERO,
-        "Play while playing must restart current track from 0:00"
+        Duration::ZERO,
+        "Play while paused must play the current track from 0:00"
     );
-    assert_eq!(
-        driver.with(|p| p.engine.position()),
-        std::time::Duration::ZERO
-    );
+    assert_eq!(driver.with(|p| p.engine.position()), Duration::ZERO);
     assert_eq!(driver.with(|p| p.displayed_second), 0);
     assert_eq!(driver.with(|p| p.mpris.position_us()), 0);
-
-    // Paused at 0:03 -> Play resumes playback without resetting position.
-    driver.send(Message::Scrub(0.5, false));
-    driver.send(Message::Pause);
-    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
-    assert_eq!(
-        driver.with(|p| p.last_position),
-        std::time::Duration::from_secs(3)
-    );
-    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
-        ShortcutAction::Play,
-    )));
-    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
-    assert_eq!(
-        driver.with(Pulse::current_position),
-        std::time::Duration::from_secs(3),
-        "Play while paused must resume from paused position"
-    );
 
     // Stopped (even after scrubbing to 0:03) -> Play starts current track from 0:00.
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
@@ -873,39 +876,40 @@ fn global_shortcut_previous_and_next_step_tracks_across_all_states() {
     assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
     assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
 
-    // Next while paused -> advances to track 1 playing at 0:00.
+    // Next while paused -> advances to track 1 paused at 0:00.
     driver.send(Message::Pause);
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
         ShortcutAction::Next,
     )));
     assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
-    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
 
-    // Previous while paused past 3s -> jumps to track 0 playing at 0:00.
+    // Previous while paused past 3s -> jumps to track 0 paused at 0:00.
     driver.send(Message::Scrub(0.5, false));
-    driver.send(Message::Pause);
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
         ShortcutAction::Previous,
     )));
     assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
-    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
 
-    // Next while stopped -> advances to track 1 playing at 0:00.
+    // Next while stopped -> advances to track 1 paused at 0:00.
     driver.send(Message::Stop);
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
         ShortcutAction::Next,
     )));
     assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
-    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
 
-    // Previous while stopped -> jumps to track 0 playing at 0:00.
+    // Previous while stopped -> jumps to track 0 paused at 0:00.
     driver.send(Message::Stop);
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
         ShortcutAction::Previous,
     )));
     assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
-    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
 
+    // Resume playing before checking end-of-queue stop.
+    driver.send(Message::Play);
     // Next past the last track (Repeat Off) stops cleanly with engine position reset to 0:00.
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
         ShortcutAction::Next,
@@ -928,4 +932,219 @@ fn global_shortcut_previous_and_next_step_tracks_across_all_states() {
         std::time::Duration::ZERO,
         "end-of-queue stop must reset engine position to 0:00"
     );
+}
+
+#[test]
+fn manual_next_and_previous_keep_paused_or_stopped_state_while_auto_advance_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "01-a.wav", 8);
+    let b = write_wav(dir.path(), "02-b.wav", 8);
+    let c = write_wav(dir.path(), "03-c.wav", 8);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a, b, c],
+        replace: true,
+    });
+    driver.run_until("tracks queued", |d| {
+        d.with(|p| p.queue.len() == 3 && p.current_waveform_bins().is_some())
+    });
+
+    // Pause, then step Next and Previous via UI messages -> stay paused at 0:00.
+    driver.send(Message::Pause);
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    driver.send(Message::Next);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+
+    driver.send(Message::Previous);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+
+    // Paused past 3s -> Previous restarts current track and stays paused.
+    driver.send(Message::Scrub(0.5, false));
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        std::time::Duration::from_secs(4)
+    );
+    driver.send(Message::Previous);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+    assert_eq!(driver.with(|p| p.last_position), std::time::Duration::ZERO);
+
+    // Stopped -> MPRIS Next and Previous load track paused without starting playback.
+    driver.send(Message::Stop);
+    driver.send(Message::Mpris(MprisCommand::Next));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+
+    driver.send(Message::Stop);
+    driver.send(Message::Mpris(MprisCommand::Previous));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(0));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Paused);
+
+    // Playing -> Next and natural TrackEnded auto-advance both continue playing.
+    driver.send(Message::Play);
+    driver.send(Message::Next);
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(1));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+
+    let generation = driver.with(|p| p.engine.generation());
+    driver.send(Message::Engine(EngineEvent::TrackEnded { generation }));
+    assert_eq!(driver.with(|p| p.queue.current_index()), Some(2));
+    assert_eq!(driver.with(|p| p.status), PlaybackStatus::Playing);
+}
+
+#[test]
+fn global_shortcut_seek_forward_and_backward_step_repeat_clamp_and_handle_zero_duration() {
+    let dir = tempfile::tempdir().unwrap();
+    // 10s track -> 2% step = 200ms.
+    let track = write_wav(dir.path(), "01-ten.wav", 10);
+
+    // Empty queue no-ops cleanly and does not arm repeat.
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::SeekForward,
+    )));
+    assert!(driver.with(|p| p.shortcut_repeat.active().is_none()));
+    assert_eq!(driver.with(Pulse::current_position), Duration::ZERO);
+
+    // Zero-duration track no-ops cleanly and does not arm repeat.
+    let zero_path = dir.path().join("00-zero.wav");
+    std::fs::write(&zero_path, b"not-audio").unwrap();
+    driver.send(Message::OpenPaths {
+        paths: vec![zero_path],
+        replace: true,
+    });
+    driver.run_until("zero track queued", |d| d.with(|p| p.queue.len() == 1));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::SeekForward,
+    )));
+    assert!(driver.with(|p| p.shortcut_repeat.active().is_none()));
+
+    // Real 10s track: Activated steps +200ms immediately and arms held repeat.
+    driver.send(Message::OpenPaths {
+        paths: vec![track],
+        replace: true,
+    });
+    driver.run_until("10s waveform ready", |d| {
+        d.with(|p| p.current_waveform_bins().is_some())
+    });
+    driver.send(Message::Pause);
+
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::SeekForward,
+    )));
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        driver.with(|p| p.shortcut_repeat.active()),
+        Some(ShortcutAction::SeekForward)
+    );
+
+    // Holding lets the repeat timer fire smoothly until Deactivated.
+    driver.run_until("held seek forward repeats", |d| {
+        d.with(Pulse::current_position) >= Duration::from_millis(600)
+    });
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Deactivated(
+        ShortcutAction::SeekForward,
+    )));
+    assert!(driver.with(|p| p.shortcut_repeat.active().is_none()));
+    let after_release = driver.with(Pulse::current_position);
+    std::thread::sleep(Duration::from_millis(160));
+    driver.settle();
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        after_release,
+        "Deactivated must stop seek repeat"
+    );
+
+    // Clamps to duration on forward seek and Duration::ZERO on backward seek.
+    driver.send(Message::Scrub(0.99, false));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::SeekForward,
+    )));
+    assert_eq!(
+        driver.with(Pulse::current_position),
+        Duration::from_secs(10)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Deactivated(
+        ShortcutAction::SeekForward,
+    )));
+
+    driver.send(Message::Scrub(0.01, false));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::SeekBackward,
+    )));
+    assert_eq!(driver.with(Pulse::current_position), Duration::ZERO);
+
+    // Portal Unavailable cancels any held repeat cleanly.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Unavailable));
+    assert!(driver.with(|p| p.shortcut_repeat.active().is_none()));
+}
+
+#[test]
+fn global_shortcut_volume_up_and_down_step_repeat_unmute_and_clamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut driver = new_driver(dir.path());
+    assert!((driver.with(|p| p.volume) - 1.0).abs() < 1e-6);
+
+    // VolumeDown steps -5% immediately, repeats while held, and stops on Deactivated.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::VolumeDown,
+    )));
+    assert!((driver.with(|p| p.volume) - 0.95).abs() < 1e-6);
+    driver.run_until("held volume down repeats", |d| {
+        d.with(|p| p.volume <= 0.85 + 1e-6)
+    });
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Deactivated(
+        ShortcutAction::VolumeDown,
+    )));
+    assert!(driver.with(|p| p.shortcut_repeat.active().is_none()));
+    let settled_vol = driver.with(|p| p.volume);
+    std::thread::sleep(Duration::from_millis(140));
+    driver.settle();
+    assert!((driver.with(|p| p.volume) - settled_vol).abs() < 1e-6);
+
+    // Clamp at 0.0 on VolumeDown.
+    driver.send(Message::SetVolume(0.02));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::VolumeDown,
+    )));
+    assert!(driver.with(|p| p.volume).abs() < 1e-6);
+
+    // Mute at an audible level, then activate VolumeUp: unmutes, steps +5%, replaces held
+    // VolumeDown, and ignores stale Deactivated(VolumeDown).
+    driver.send(Message::SetVolume(0.25));
+    driver.send(Message::ToggleMute);
+    assert!(driver.with(|p| p.muted));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::VolumeUp,
+    )));
+    assert!(!driver.with(|p| p.muted));
+    assert!((driver.with(|p| p.volume) - 0.30).abs() < 1e-6);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Deactivated(
+        ShortcutAction::VolumeDown,
+    )));
+    assert_eq!(
+        driver.with(|p| p.shortcut_repeat.active()),
+        Some(ShortcutAction::VolumeUp)
+    );
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Deactivated(
+        ShortcutAction::VolumeUp,
+    )));
+    assert!(driver.with(|p| p.shortcut_repeat.active().is_none()));
+
+    // Clamp at 1.0 on VolumeUp.
+    driver.send(Message::SetVolume(0.98));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Activated(
+        ShortcutAction::VolumeUp,
+    )));
+    assert!((driver.with(|p| p.volume) - 1.0).abs() < 1e-6);
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Deactivated(
+        ShortcutAction::VolumeUp,
+    )));
 }

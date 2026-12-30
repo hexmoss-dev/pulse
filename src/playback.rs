@@ -15,7 +15,9 @@ use meridian_toolkit::files;
 
 use crate::{
     MAX_COVER_BLOB_BYTES, MAX_COVER_BLOBS, META_BATCH_SIZE, META_BULK_BATCH_SIZE, Message,
-    OpenOrigin, Pulse, RESTART_THRESHOLD, SPECTRUM_TICK, STANDALONE_POSITION_TICK, StoredCover,
+    OpenOrigin, Pulse, RESTART_THRESHOLD, SHORTCUT_REPEAT_DELAY, SHORTCUT_SEEK_REPEAT,
+    SHORTCUT_SEEK_SHARE, SHORTCUT_VOLUME_REPEAT, SPECTRUM_TICK, STANDALONE_POSITION_TICK,
+    StoredCover, VOLUME_STEP,
     config::{self, Config, OpenMode},
     engine::EngineEvent,
     global_shortcuts::{
@@ -103,6 +105,12 @@ impl Pulse {
     /// leave stop-after-current disarmed.
     pub(crate) fn stop_playback(&mut self) {
         self.stop_after_current = false;
+        if matches!(
+            self.shortcut_repeat.active(),
+            Some(ShortcutAction::SeekForward | ShortcutAction::SeekBackward)
+        ) {
+            let _ = self.shortcut_repeat.take();
+        }
         self.cancel_waveform_task();
         self.status = PlaybackStatus::Stopped;
         self.scrubbing = None;
@@ -518,6 +526,7 @@ impl Pulse {
                 portal_version,
                 shortcuts,
             } => {
+                self.cancel_held_shortcut(true);
                 self.global_shortcuts_state = GlobalShortcutsState {
                     status: GlobalShortcutsStatus::Ready,
                     portal_version,
@@ -531,6 +540,7 @@ impl Pulse {
                 true
             }
             GlobalShortcutsEvent::Declined { portal_version } => {
+                self.cancel_held_shortcut(true);
                 self.global_shortcuts_state = GlobalShortcutsState {
                     status: GlobalShortcutsStatus::Declined,
                     portal_version,
@@ -540,6 +550,7 @@ impl Pulse {
                 true
             }
             GlobalShortcutsEvent::Unavailable => {
+                self.cancel_held_shortcut(true);
                 self.global_shortcuts_state = GlobalShortcutsState {
                     status: GlobalShortcutsStatus::Unavailable,
                     portal_version: 0,
@@ -548,8 +559,8 @@ impl Pulse {
                 };
                 true
             }
-            GlobalShortcutsEvent::Activated(action) => self.apply_shortcut_action(action),
-            GlobalShortcutsEvent::Deactivated(_) => false,
+            GlobalShortcutsEvent::Activated(action) => self.activate_shortcut_action(action),
+            GlobalShortcutsEvent::Deactivated(action) => self.deactivate_shortcut_action(action),
             GlobalShortcutsEvent::ConfigureFailed(error) => {
                 self.undo_toast = None;
                 self.show_toast(tr!("toast-cannot-configure-shortcuts", error = error));
@@ -558,7 +569,66 @@ impl Pulse {
         }
     }
 
-    fn apply_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+    fn activate_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+        self.cancel_held_shortcut(true);
+        let changed = self.apply_shortcut_action(action, true);
+        if action.is_repeatable() && self.can_repeat_shortcut(action) {
+            self.shortcut_repeat
+                .arm(&self.sender, action, SHORTCUT_REPEAT_DELAY);
+        }
+        changed
+    }
+
+    fn deactivate_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+        if self.shortcut_repeat.active() == Some(action) {
+            self.cancel_held_shortcut(true);
+        }
+        false
+    }
+
+    pub(crate) fn step_shortcut_repeat(&mut self, action: ShortcutAction, generation: u64) -> bool {
+        if !self.shortcut_repeat.matches(action, generation) {
+            return false;
+        }
+        let changed = self.apply_shortcut_action(action, false);
+        if self.can_repeat_shortcut(action) {
+            let interval = match action {
+                ShortcutAction::SeekForward | ShortcutAction::SeekBackward => SHORTCUT_SEEK_REPEAT,
+                _ => SHORTCUT_VOLUME_REPEAT,
+            };
+            self.shortcut_repeat.arm(&self.sender, action, interval);
+        } else {
+            let _ = self.shortcut_repeat.take();
+        }
+        changed
+    }
+
+    fn can_repeat_shortcut(&self, action: ShortcutAction) -> bool {
+        match action {
+            ShortcutAction::SeekForward | ShortcutAction::SeekBackward => self
+                .queue
+                .current()
+                .is_some_and(|track| !self.current_duration(track).is_zero()),
+            ShortcutAction::VolumeUp | ShortcutAction::VolumeDown => true,
+            _ => false,
+        }
+    }
+
+    fn cancel_held_shortcut(&mut self, persist_volume: bool) {
+        let Some(action) = self.shortcut_repeat.take() else {
+            return;
+        };
+        if persist_volume
+            && matches!(
+                action,
+                ShortcutAction::VolumeUp | ShortcutAction::VolumeDown
+            )
+        {
+            self.persist_state();
+        }
+    }
+
+    fn apply_shortcut_action(&mut self, action: ShortcutAction, persist: bool) -> bool {
         match action {
             ShortcutAction::Play => self.play_or_restart(),
             ShortcutAction::Pause => self.toggle_pause(),
@@ -575,6 +645,10 @@ impl Pulse {
                 true
             }
             ShortcutAction::StopAfterCurrent => self.apply(Message::ToggleStopAfterCurrent),
+            ShortcutAction::SeekForward => self.seek_by_percent(SHORTCUT_SEEK_SHARE),
+            ShortcutAction::SeekBackward => self.seek_by_percent(-SHORTCUT_SEEK_SHARE),
+            ShortcutAction::VolumeUp => self.adjust_volume_step(VOLUME_STEP, persist),
+            ShortcutAction::VolumeDown => self.adjust_volume_step(-VOLUME_STEP, persist),
         }
     }
 
@@ -656,11 +730,12 @@ impl Pulse {
             return true;
         }
         match self.status {
-            PlaybackStatus::Playing => {
+            PlaybackStatus::Playing => self.set_playing(false),
+            PlaybackStatus::Paused => {
                 self.scrubbing = None;
                 self.seek_to(Duration::ZERO);
+                self.set_playing(true);
             }
-            PlaybackStatus::Paused => self.set_playing(true),
             PlaybackStatus::Stopped => unreachable!("handled above"),
         }
         true
@@ -687,8 +762,9 @@ impl Pulse {
         if self.queue.is_empty() {
             return false;
         }
+        let autoplay = self.is_playing();
         if self.queue.step_previous().is_some() {
-            self.load_current(Duration::ZERO, true);
+            self.load_current(Duration::ZERO, autoplay);
         } else if self.queue.current().is_some() {
             self.seek_to(Duration::ZERO);
         }
@@ -696,8 +772,9 @@ impl Pulse {
     }
 
     pub(crate) fn go_next(&mut self, auto_advance: bool) {
+        let autoplay = auto_advance || self.is_playing();
         if self.queue.advance_next(auto_advance).is_some() {
-            self.load_current(Duration::ZERO, true);
+            self.load_current(Duration::ZERO, autoplay);
         } else {
             self.stop_playback();
         }
@@ -708,11 +785,49 @@ impl Pulse {
             self.seek_to(Duration::ZERO);
             return;
         }
+        let autoplay = self.is_playing();
         if self.queue.step_previous().is_some() {
-            self.load_current(Duration::ZERO, true);
+            self.load_current(Duration::ZERO, autoplay);
         } else if self.queue.current().is_some() {
             self.seek_to(Duration::ZERO);
         }
+    }
+
+    fn adjust_volume_step(&mut self, delta: f32, persist: bool) -> bool {
+        let next = ((self.volume + delta).clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        let was_muted = self.muted;
+        let was_volume = self.volume;
+        self.set_volume(next, persist);
+        self.muted != was_muted || (self.volume - was_volume).abs() > f32::EPSILON
+    }
+
+    fn seek_by_percent(&mut self, share: f64) -> bool {
+        if !share.is_finite() {
+            return false;
+        }
+        let Some(track) = self.queue.current() else {
+            return false;
+        };
+        let duration = self.current_duration(track);
+        if duration.is_zero() {
+            return false;
+        }
+        let step = duration.mul_f64(share.abs());
+        if step.is_zero() {
+            return false;
+        }
+        let current = self.current_position();
+        let target = if share >= 0.0 {
+            current.saturating_add(step).min(duration)
+        } else {
+            current.saturating_sub(step)
+        };
+        if target == current {
+            return false;
+        }
+        self.scrubbing = None;
+        self.seek_to(target);
+        true
     }
 
     pub(crate) fn set_volume(&mut self, volume: f32, persist: bool) {

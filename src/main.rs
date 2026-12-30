@@ -41,7 +41,9 @@ use meridian_toolkit::{
 use crate::{
     config::{Config, OpenMode},
     engine::{AudioEngine, EngineEvent},
-    global_shortcuts::{GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState},
+    global_shortcuts::{
+        GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState, ShortcutAction,
+    },
     metadata::TrackMeta,
     mpris::{MprisCommand, MprisService, MprisState, PlaybackStatus},
     queue::{PersistedState, Queue, QueueItem, QueueSnapshot, RepeatMode, StateSaver},
@@ -57,6 +59,10 @@ pub(crate) const STANDALONE_POSITION_TICK: Duration = Duration::from_millis(250)
 pub(crate) const SEEK_SECONDS: i64 = 5;
 pub(crate) const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 pub(crate) const VOLUME_STEP: f32 = 0.05;
+pub(crate) const SHORTCUT_SEEK_SHARE: f64 = 0.02;
+pub(crate) const SHORTCUT_REPEAT_DELAY: Duration = Duration::from_millis(280);
+pub(crate) const SHORTCUT_SEEK_REPEAT: Duration = Duration::from_millis(100);
+pub(crate) const SHORTCUT_VOLUME_REPEAT: Duration = Duration::from_millis(80);
 /// Fixed width of the main window, and its fixed height while the playlist is docked.
 pub(crate) const DEFAULT_WINDOW_SIZE: (u32, u32) = (360, 720);
 /// Narrowest window width: the transport row and the stacked volume slider fit.
@@ -125,6 +131,50 @@ fn main() -> ExitCode {
                 default_cache_dir(),
             )
         })
+}
+
+#[derive(Default)]
+pub(crate) struct ShortcutRepeatState {
+    pub(crate) held: Option<HeldShortcut>,
+    generation: u64,
+}
+
+impl ShortcutRepeatState {
+    pub(crate) fn active(&self) -> Option<ShortcutAction> {
+        self.held.as_ref().map(|held| held.action)
+    }
+
+    pub(crate) fn matches(&self, action: ShortcutAction, generation: u64) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|held| held.action == action && held.generation == generation)
+    }
+
+    pub(crate) fn arm(
+        &mut self,
+        sender: &Sender<Message>,
+        action: ShortcutAction,
+        delay: Duration,
+    ) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let timer = sender.after(delay, Message::ShortcutRepeat { action, generation });
+        self.held = Some(HeldShortcut {
+            action,
+            generation,
+            _timer: timer,
+        });
+    }
+
+    pub(crate) fn take(&mut self) -> Option<ShortcutAction> {
+        self.held.take().map(|held| held.action)
+    }
+}
+
+pub(crate) struct HeldShortcut {
+    pub(crate) action: ShortcutAction,
+    pub(crate) generation: u64,
+    pub(crate) _timer: Timer,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +246,10 @@ pub enum Message {
     Engine(EngineEvent),
     Mpris(MprisCommand),
     GlobalShortcuts(GlobalShortcutsEvent),
+    ShortcutRepeat {
+        action: ShortcutAction,
+        generation: u64,
+    },
     ConfigureGlobalShortcuts,
     SetOpenMode(OpenMode),
     SetKeepInBackground(bool),
@@ -280,6 +334,7 @@ pub struct Pulse {
     pub(crate) mpris: MprisService,
     global_shortcuts: GlobalShortcutsService,
     pub(crate) global_shortcuts_state: GlobalShortcutsState,
+    pub(crate) shortcut_repeat: ShortcutRepeatState,
     pub(crate) state_saver: StateSaver,
     pub(crate) cache_dir: PathBuf,
     pub(crate) queue: Queue,
@@ -466,6 +521,7 @@ impl Pulse {
             mpris,
             global_shortcuts,
             global_shortcuts_state: GlobalShortcutsState::default(),
+            shortcut_repeat: ShortcutRepeatState::default(),
             state_saver,
             cache_dir,
             queue: Queue::new(),
@@ -743,6 +799,9 @@ impl Pulse {
             Message::Engine(event) => return self.apply_engine_event(event),
             Message::Mpris(cmd) => return self.apply_mpris_command(cmd),
             Message::GlobalShortcuts(event) => return self.apply_global_shortcuts_event(event),
+            Message::ShortcutRepeat { action, generation } => {
+                return self.step_shortcut_repeat(action, generation);
+            }
             Message::ConfigureGlobalShortcuts => {
                 self.configure_global_shortcuts(String::new());
                 return false;
