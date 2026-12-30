@@ -2,7 +2,7 @@
 
 The audio player of the Meridian desktop, written in Rust on `meridian-toolkit` and `meridian-media`.
 
-![Pulse playing a track with embedded cover art, whole-track waveform seek bar, and playback controls](data/screenshots/player.png)
+![Pulse compact player deck with embedded cover art, whole-track waveform seek bar, playback controls, and volume slider](data/screenshots/compact.png)
 
 ## What it does
 
