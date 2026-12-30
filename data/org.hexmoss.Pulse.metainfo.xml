@@ -59,21 +59,21 @@
   <screenshots>
     <screenshot type="default">
       <image>https://raw.githubusercontent.com/hexmoss-dev/pulse/v0.2.0/data/screenshots/player.png</image>
-      <caption>Play audio with embedded cover art and a whole-track waveform seek bar</caption>
-      <caption xml:lang="uk">Відтворення аудіо з обкладинкою та інтерактивною хвильовою шкалою перемотування</caption>
-      <caption xml:lang="ru">Воспроизведение аудио с обложкой и интерактивной волновой шкалой перемотки</caption>
+      <caption>Play audio with embedded cover art, a whole-track waveform seek bar, and a docked playlist</caption>
+      <caption xml:lang="uk">Відтворення аудіо з обкладинкою, хвильовою шкалою перемотування та прикріпленим списком</caption>
+      <caption xml:lang="ru">Воспроизведение аудио с обложкой, волновой шкалой перемотки и прикреплённым плейлистом</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/hexmoss-dev/pulse/v0.2.0/data/screenshots/queue.png</image>
-      <caption>Arrange tracks in the persistent playback queue beside the player</caption>
-      <caption xml:lang="uk">Керування чергою відтворення поруч із програвачем</caption>
-      <caption xml:lang="ru">Управление очередью воспроизведения рядом с проигрывателем</caption>
+      <caption>Manage numbered tracks and playback controls in a detached playlist window</caption>
+      <caption xml:lang="uk">Керування нумерованими доріжками й відтворенням у відокремленому вікні списку</caption>
+      <caption xml:lang="ru">Управление нумерованными дорожками и воспроизведением в откреплённом окне плейлиста</caption>
     </screenshot>
     <screenshot>
       <image>https://raw.githubusercontent.com/hexmoss-dev/pulse/v0.2.0/data/screenshots/compact.png</image>
-      <caption>Adapt playback controls and waveform cleanly to compact windows</caption>
-      <caption xml:lang="uk">Адаптивне компонування керування та хвильової шкали для компактних вікон</caption>
-      <caption xml:lang="ru">Адаптивная компоновка управления и волновой шкалы для компактных окон</caption>
+      <caption>Collapse the playlist to keep playback controls and the waveform in a compact deck</caption>
+      <caption xml:lang="uk">Згортання списку відтворення для компактної деки з керуванням і хвильовою шкалою</caption>
+      <caption xml:lang="ru">Сворачивание плейлиста для компактной деки с управлением и волновой шкалой</caption>
     </screenshot>
   </screenshots>
   <releases>
