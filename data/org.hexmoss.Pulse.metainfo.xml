@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.7.0" date="2026-12-30">
+      <description>
+        <p>Audio Player keeps its global shortcuts portal session open after a declined prompt so Preferences offers Configure Global Shortcuts and Try Again without restarting, disables Next and Previous stepping across controls, shortcuts, tray, and MPRIS when only one track is queued, clears active playlist selection on manual track switches while preserving selection on natural auto-advance, and builds against meridian-toolkit and meridian-media 0.11.2.</p>
+        <p xml:lang="uk">Аудіоплеєр зберігає сеанс порталу глобальних скорочень відкритим після відмови, щоб у «Параметрах» були доступні «Налаштувати глобальні скорочення» та «Спробувати ще раз» без перезапуску, вимикає перехід до попередньої та наступної доріжки в елементах керування, скороченнях, треї й MPRIS, коли в черзі лише одна доріжка, скидає виділення списку відтворення під час ручного перемикання, зберігаючи його при природному автопереході, та збирається з meridian-toolkit і meridian-media 0.11.2.</p>
+        <p xml:lang="ru">Аудиоплеер сохраняет сеанс портала глобальных сочетаний клавиш открытым после отказа, чтобы в «Параметрах» были доступны «Настроить глобальные сочетания клавиш» и «Повторить попытку» без перезапуска, отключает переключение на предыдущую и следующую дорожку в элементах управления, сочетаниях клавиш, трее и MPRIS при одной дорожке в очереди, сбрасывает выделение списка воспроизведения при ручном переключении, сохраняя его при естественном автопереходе, и собирается с meridian-toolkit и meridian-media 0.11.2.</p>
+      </description>
+    </release>
     <release version="0.6.1" date="2026-12-30">
       <description>
         <p>Audio Player adds four global shortcuts for Seek Forward and Seek Backward in 2% steps and Volume Up and Volume Down in 5% steps, with continuous repeat while a key is held. Switching to the next or previous track keeps playback paused or stopped when audio is not playing so the desktop OSD can announce the track without starting playback, and Play / Restart pauses active playback and restarts from the beginning when paused while Pause / Unpause resumes from the current position. Application screenshots reflect the compact deck and detachable playlist layout, and Audio Player builds against meridian-toolkit and meridian-media 0.11.1.</p>

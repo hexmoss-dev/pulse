@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.6.1
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -148,6 +148,11 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.7.0-1
+- Keep declined global shortcuts sessions open to configure or retry from Preferences
+- Disable single-track previous and next stepping and clear playlist selection on manual track switches
+- Build against meridian-toolkit and meridian-media 0.11.2
+
 * Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.6.1-1
 - Add global shortcuts for timeline seeking and volume control with held-key repeat
 - Keep paused or stopped playback inactive on manual track switches and pause on active Play / Restart
