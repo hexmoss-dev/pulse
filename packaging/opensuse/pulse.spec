@@ -128,8 +128,9 @@ install -Dpm 0644 data/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg \
 for catalog in locale/*/pulse.ftl; do
   lang=$(basename "$(dirname "$catalog")")
   [ "$lang" = "en-US" ] && continue
+  rpm_lang="${lang//-/_}"
   install -Dpm 0644 "$catalog" "%{buildroot}%{_datadir}/locale/${lang}/pulse.ftl"
-  echo "%%lang(${lang}) %{_datadir}/locale/${lang}/pulse.ftl" >> %{name}.lang
+  echo "%%lang(${rpm_lang}) %{_datadir}/locale/${lang}/pulse.ftl" >> %{name}.lang
 done
 sort -u -o %{name}.lang %{name}.lang
 
