@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "pulse"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-channel",
  "fluent-syntax",
