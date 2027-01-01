@@ -1,5 +1,5 @@
-//! Verifies catalog integrity across English, Russian, and Ukrainian Fluent files,
-//! source `tr!` call parity, and live plural resolution via `meridian-i18n`.
+//! Verifies catalog integrity across all shipped Fluent files, source `tr!`
+//! call parity, and live plural resolution via `meridian-i18n`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -71,14 +71,14 @@ fn translations_have_exact_key_and_variable_parity() {
         checked.insert(lang.to_string_lossy().into_owned());
     }
 
-    assert!(
-        checked.contains("ru"),
-        "expected Russian catalog in locale/ru/"
-    );
-    assert!(
-        checked.contains("uk"),
-        "expected Ukrainian catalog in locale/uk/"
-    );
+    for expected in [
+        "de", "es", "fr", "it", "ja", "ko", "pl", "pt-BR", "ru", "uk", "zh-CN",
+    ] {
+        assert!(
+            checked.contains(expected),
+            "expected {expected} catalog in locale/{expected}/"
+        );
+    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -90,7 +90,20 @@ fn plural_resolution_via_meridian_i18n() {
     }
 
     let exe = env::current_exe().expect("test executable path");
-    for (lang, posix) in [("en-US", "C"), ("ru", "ru_RU.UTF-8"), ("uk", "uk_UA.UTF-8")] {
+    for (lang, posix) in [
+        ("en-US", "C"),
+        ("de", "de_DE.UTF-8"),
+        ("es", "es_ES.UTF-8"),
+        ("fr", "fr_FR.UTF-8"),
+        ("it", "it_IT.UTF-8"),
+        ("ja", "ja_JP.UTF-8"),
+        ("ko", "ko_KR.UTF-8"),
+        ("pl", "pl_PL.UTF-8"),
+        ("pt-BR", "pt_BR.UTF-8"),
+        ("ru", "ru_RU.UTF-8"),
+        ("uk", "uk_UA.UTF-8"),
+        ("zh-CN", "zh_CN.UTF-8"),
+    ] {
         let output = Command::new(&exe)
             .args([
                 "--exact",
@@ -139,82 +152,106 @@ fn check_parity(
     }
 }
 
+type PluralCase = (&'static str, usize, &'static str);
+
+const PLURAL_CASES: &[(&str, &[PluralCase])] = &[
+    (
+        "en-US",
+        &[
+            ("queue-track-count", 0, "0 tracks"),
+            ("queue-track-count", 1, "1 track"),
+            ("queue-track-count", 2, "2 tracks"),
+        ],
+    ),
+    (
+        "de",
+        &[
+            ("queue-track-count", 1, "1 Titel"),
+            ("queue-track-count", 2, "2 Titel"),
+        ],
+    ),
+    (
+        "es",
+        &[
+            ("queue-track-count", 1, "1 pista"),
+            ("queue-track-count", 2, "2 pistas"),
+        ],
+    ),
+    (
+        "fr",
+        &[
+            ("queue-track-count", 0, "0 piste"),
+            ("queue-track-count", 1, "1 piste"),
+            ("queue-track-count", 2, "2 pistes"),
+        ],
+    ),
+    (
+        "it",
+        &[
+            ("queue-track-count", 1, "1 traccia"),
+            ("queue-track-count", 2, "2 tracce"),
+        ],
+    ),
+    ("ja", &[("queue-track-count", 3, "3曲")]),
+    ("ko", &[("queue-track-count", 3, "트랙 3곡")]),
+    (
+        "pl",
+        &[
+            ("queue-track-count", 1, "1 utwór"),
+            ("queue-track-count", 2, "2 utwory"),
+            ("queue-track-count", 5, "5 utworów"),
+            ("queue-track-count", 22, "22 utwory"),
+            ("confirm-remove-tracks-title", 2, "Usunąć 2 utwory?"),
+            ("confirm-remove-tracks-title", 5, "Usunąć 5 utworów?"),
+        ],
+    ),
+    (
+        "pt-BR",
+        &[
+            ("queue-track-count", 0, "0 faixa"),
+            ("queue-track-count", 1, "1 faixa"),
+            ("queue-track-count", 2, "2 faixas"),
+        ],
+    ),
+    (
+        "ru",
+        &[
+            ("queue-track-count", 1, "1 трек"),
+            ("queue-track-count", 2, "2 трека"),
+            ("queue-track-count", 5, "5 треков"),
+            ("queue-track-count", 22, "22 трека"),
+            ("confirm-remove-tracks-title", 2, "Убрать 2 трека?"),
+            ("confirm-remove-tracks-title", 5, "Убрать 5 треков?"),
+        ],
+    ),
+    (
+        "uk",
+        &[
+            ("queue-track-count", 1, "1 трек"),
+            ("queue-track-count", 2, "2 треки"),
+            ("queue-track-count", 5, "5 треків"),
+            ("queue-track-count", 22, "22 треки"),
+            ("confirm-remove-tracks-title", 2, "Прибрати 2 треки?"),
+            ("confirm-remove-tracks-title", 5, "Прибрати 5 треків?"),
+        ],
+    ),
+    ("zh-CN", &[("queue-track-count", 3, "3 首曲目")]),
+];
+
 fn assert_plurals_for(lang: &str) {
     let catalog = Catalog::new("pulse", ENGLISH_FTL);
-    match lang {
-        "en-US" => {
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 0_usize),
-                "0 tracks"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 1_usize),
-                "1 track"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 2_usize),
-                "2 tracks"
-            );
-            assert!(
-                tr!(@ catalog, "confirm-clear-playlist-body", count = 1_usize).contains("1 track")
-            );
-            assert!(
-                tr!(@ catalog, "confirm-clear-playlist-body", count = 3_usize).contains("3 tracks")
-            );
-        }
-        "ru" => {
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 1_usize),
-                "1 трек"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 2_usize),
-                "2 трека"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 5_usize),
-                "5 треков"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 22_usize),
-                "22 трека"
-            );
-            assert_eq!(
-                tr!(@ catalog, "confirm-remove-tracks-title", count = 2_usize),
-                "Убрать 2 трека?"
-            );
-            assert_eq!(
-                tr!(@ catalog, "confirm-remove-tracks-title", count = 5_usize),
-                "Убрать 5 треков?"
-            );
-        }
-        "uk" => {
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 1_usize),
-                "1 трек"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 2_usize),
-                "2 треки"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 5_usize),
-                "5 треків"
-            );
-            assert_eq!(
-                tr!(@ catalog, "queue-track-count", count = 22_usize),
-                "22 треки"
-            );
-            assert_eq!(
-                tr!(@ catalog, "confirm-remove-tracks-title", count = 2_usize),
-                "Прибрати 2 треки?"
-            );
-            assert_eq!(
-                tr!(@ catalog, "confirm-remove-tracks-title", count = 5_usize),
-                "Прибрати 5 треків?"
-            );
-        }
-        other => panic!("unexpected locale {other}"),
+    let (_, cases) = PLURAL_CASES
+        .iter()
+        .find(|(code, _)| *code == lang)
+        .unwrap_or_else(|| panic!("unexpected locale {lang}"));
+    for &(id, count, expected) in *cases {
+        assert_eq!(tr!(@ catalog, id, count = count), expected);
+    }
+    if lang == "en-US" {
+        assert!(tr!(@ catalog, "confirm-clear-playlist-body", count = 1_usize).contains("1 track"));
+        assert!(
+            tr!(@ catalog, "confirm-clear-playlist-body", count = 3_usize).contains("3 tracks")
+        );
     }
 }
 
