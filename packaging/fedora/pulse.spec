@@ -7,7 +7,7 @@
 
 Name:           pulse
 # The release workflow and Copr set Version to the tag they build.
-Version:        0.7.0
+Version:        0.7.1
 Release:        1%{?dist}
 Summary:        Play audio
 
@@ -148,6 +148,10 @@ test -x %{buildroot}%{_bindir}/pulse
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Fri Jan 01 2027 sachesi <xsachesi@pm.me> - 0.7.1-1
+- Build against meridian-toolkit, meridian-media, and meridian crates 0.12.1
+- Add openSUSE OBS and Arch AUR packaging
+
 * Wed Dec 30 2026 sachesi <xsachesi@pm.me> - 0.7.0-1
 - Keep declined global shortcuts sessions open to configure or retry from Preferences
 - Disable single-track previous and next stepping and clear playlist selection on manual track switches

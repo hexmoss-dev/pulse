@@ -77,6 +77,13 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.7.1" date="2027-01-01">
+      <description>
+        <p>Audio Player builds against meridian-toolkit, meridian-media, and meridian crates 0.12.1, reducing resize buffer churn on external Wayland compositors, painting opaque theme-polarity fallbacks for unfrosted glass panes, adapting control contrast on accent surfaces, and adding openSUSE OBS and Arch AUR packaging.</p>
+        <p xml:lang="uk">Аудіоплеєр збирається з meridian-toolkit, meridian-media та бібліотеками meridian 0.12.1, зменшуючи навантаження на буфери під час зміни розміру на сторонніх композиторах Wayland, малюючи непрозорі тла відповідно до теми для нематових скляних панелей, адаптуючи контраст елементів керування на акцентних поверхнях і додаючи пакунки для openSUSE OBS та Arch AUR.</p>
+        <p xml:lang="ru">Аудиоплеер собирается с meridian-toolkit, meridian-media и библиотеками meridian 0.12.1, снижая нагрузку на буферы при изменении размера в сторонних композиторах Wayland, рисуя непрозрачный фон в соответствии с темой для нематовых стеклянных панелей, адаптируя контраст элементов управления на акцентных поверхностях и добавляя пакеты для openSUSE OBS и Arch AUR.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-30">
       <description>
         <p>Audio Player keeps its global shortcuts portal session open after a declined prompt so Preferences offers Configure Global Shortcuts and Try Again without restarting, disables Next and Previous stepping across controls, shortcuts, tray, and MPRIS when only one track is queued, clears active playlist selection on manual track switches while preserving selection on natural auto-advance, and builds against meridian-toolkit and meridian-media 0.11.2.</p>
