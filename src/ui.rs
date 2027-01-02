@@ -28,7 +28,11 @@ const DROP_INSET: f32 = 8.0;
 /// while it is shown in this window.
 pub fn page_content(pulse: &Pulse, cx: &Context) -> View<Message> {
     let top_inset = toolbar_height(cx.style().corner_scale);
-    let bottom_clearance = cx.bottom_clearance();
+    let bottom_clearance = if pulse.playlist_docked() && pulse.selecting {
+        Page::action_pill_clearance(cx)
+    } else {
+        cx.bottom_clearance()
+    };
     let mut parts = vec![deck::deck(pulse, cx)];
     if pulse.playlist_docked() {
         let hairline = empty()

@@ -20,9 +20,7 @@ use crate::{
     StoredCover, VOLUME_STEP,
     config::{self, Config, OpenMode},
     engine::EngineEvent,
-    global_shortcuts::{
-        GlobalShortcutsEvent, GlobalShortcutsState, GlobalShortcutsStatus, ShortcutAction,
-    },
+    global_shortcuts::ShortcutAction,
     library,
     metadata::{self, TrackMeta},
     mpris::{MprisCommand, PlaybackStatus},
@@ -519,68 +517,7 @@ impl Pulse {
         true
     }
 
-    pub(crate) fn apply_global_shortcuts_event(&mut self, event: GlobalShortcutsEvent) -> bool {
-        match event {
-            GlobalShortcutsEvent::Ready {
-                portal_version,
-                shortcuts,
-            } => {
-                self.cancel_held_shortcut(true);
-                self.global_shortcuts_state = GlobalShortcutsState {
-                    status: GlobalShortcutsStatus::Ready,
-                    portal_version,
-                    can_configure_shortcuts: portal_version >= 2,
-                    retry_pending: false,
-                    still_declined: false,
-                    shortcuts,
-                };
-                true
-            }
-            GlobalShortcutsEvent::ShortcutsChanged(shortcuts) => {
-                self.global_shortcuts_state.shortcuts = shortcuts;
-                true
-            }
-            GlobalShortcutsEvent::Declined { portal_version } => {
-                self.cancel_held_shortcut(true);
-                let retry_pending = std::mem::take(&mut self.global_shortcuts_state.retry_pending);
-                let still_declined = retry_pending && self.preferences_open;
-                self.global_shortcuts_state = GlobalShortcutsState {
-                    status: GlobalShortcutsStatus::Declined,
-                    portal_version,
-                    can_configure_shortcuts: portal_version >= 2,
-                    retry_pending: false,
-                    still_declined,
-                    shortcuts: Vec::new(),
-                };
-                if retry_pending && !self.preferences_open {
-                    self.undo_toast = None;
-                    self.show_toast(tr!("toast-global-shortcuts-still-declined"));
-                }
-                true
-            }
-            GlobalShortcutsEvent::Unavailable => {
-                self.cancel_held_shortcut(true);
-                self.global_shortcuts_state = GlobalShortcutsState {
-                    status: GlobalShortcutsStatus::Unavailable,
-                    portal_version: 0,
-                    can_configure_shortcuts: false,
-                    retry_pending: false,
-                    still_declined: false,
-                    shortcuts: Vec::new(),
-                };
-                true
-            }
-            GlobalShortcutsEvent::Activated(action) => self.activate_shortcut_action(action),
-            GlobalShortcutsEvent::Deactivated(action) => self.deactivate_shortcut_action(action),
-            GlobalShortcutsEvent::ConfigureFailed(error) => {
-                self.undo_toast = None;
-                self.show_toast(tr!("toast-cannot-configure-shortcuts", error = error));
-                true
-            }
-        }
-    }
-
-    fn activate_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+    pub(crate) fn activate_shortcut_action(&mut self, action: ShortcutAction) -> bool {
         self.cancel_held_shortcut(true);
         let changed = self.apply_shortcut_action(action, true);
         if action.is_repeatable() && self.can_repeat_shortcut(action) {
@@ -590,7 +527,7 @@ impl Pulse {
         changed
     }
 
-    fn deactivate_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+    pub(crate) fn deactivate_shortcut_action(&mut self, action: ShortcutAction) -> bool {
         if self.shortcut_repeat.active() == Some(action) {
             self.cancel_held_shortcut(true);
         }
@@ -625,7 +562,7 @@ impl Pulse {
         }
     }
 
-    fn cancel_held_shortcut(&mut self, persist_volume: bool) {
+    pub(crate) fn cancel_held_shortcut(&mut self, persist_volume: bool) {
         let Some(action) = self.shortcut_repeat.take() else {
             return;
         };

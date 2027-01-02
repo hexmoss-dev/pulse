@@ -32,7 +32,8 @@ use std::{
 };
 
 use meridian_toolkit::{
-    PortalError,
+    Exported, PortalError,
+    global_shortcuts::ShortcutEvent,
     prelude::*,
     settings::Settings,
     tray::{Tray, TrayEvent},
@@ -42,7 +43,7 @@ use crate::{
     config::{Config, OpenMode},
     engine::{AudioEngine, EngineEvent},
     global_shortcuts::{
-        GlobalShortcutsEvent, GlobalShortcutsService, GlobalShortcutsState, GlobalShortcutsStatus,
+        GlobalShortcutsEvent, GlobalShortcutsRuntime, GlobalShortcutsState, GlobalShortcutsStatus,
         ShortcutAction,
     },
     metadata::TrackMeta,
@@ -247,6 +248,10 @@ pub enum Message {
     Engine(EngineEvent),
     Mpris(MprisCommand),
     GlobalShortcuts(GlobalShortcutsEvent),
+    GlobalShortcutsPortal(ShortcutEvent),
+    GlobalShortcutsConfigureDone,
+    ConfigureGlobalShortcutsWithParent(Option<Exported>),
+    RetryGlobalShortcutsWithParent(Option<Exported>),
     ShortcutRepeat {
         action: ShortcutAction,
         generation: u64,
@@ -335,7 +340,7 @@ pub struct Pulse {
     pub(crate) config: Config,
     pub(crate) engine: AudioEngine,
     pub(crate) mpris: MprisService,
-    global_shortcuts: GlobalShortcutsService,
+    pub(crate) global_shortcuts: GlobalShortcutsRuntime,
     pub(crate) global_shortcuts_state: GlobalShortcutsState,
     pub(crate) shortcut_repeat: ShortcutRepeatState,
     pub(crate) state_saver: StateSaver,
@@ -441,17 +446,13 @@ impl Pulse {
         let mpris = MprisService::start(move |cmd| {
             let _ = mpris_sender.send(Message::Mpris(cmd));
         });
-        let shortcuts_sender = sender.remote();
-        let global_shortcuts = GlobalShortcutsService::start(move |event| {
-            let _ = shortcuts_sender.send(Message::GlobalShortcuts(event));
-        });
         let state_saver = StateSaver::background(state_file);
         Self::with_backends(
             sender,
             settings,
             engine,
             mpris,
-            global_shortcuts,
+            true,
             state_saver,
             initial_state,
             cache_dir,
@@ -491,7 +492,7 @@ impl Pulse {
             settings,
             AudioEngine::headless(),
             MprisService::disabled(),
-            GlobalShortcutsService::disabled(),
+            false,
             state_saver,
             initial_state,
             cache_dir,
@@ -508,7 +509,7 @@ impl Pulse {
         settings: Settings,
         engine: AudioEngine,
         mpris: MprisService,
-        global_shortcuts: GlobalShortcutsService,
+        global_shortcuts_enabled: bool,
         state_saver: StateSaver,
         initial_state: Option<PersistedState>,
         cache_dir: PathBuf,
@@ -522,7 +523,7 @@ impl Pulse {
             config: initial_config,
             engine,
             mpris,
-            global_shortcuts,
+            global_shortcuts: GlobalShortcutsRuntime::new(global_shortcuts_enabled),
             global_shortcuts_state: GlobalShortcutsState::default(),
             shortcut_repeat: ShortcutRepeatState::default(),
             state_saver,
@@ -611,9 +612,16 @@ impl Pulse {
             #[cfg(test)]
             test_spectrum_publishes: Cell::new(0),
         };
-        pulse.restore_persisted(initial_state);
-        pulse.sync_tray();
+        pulse.initialize(initial_state);
         pulse
+    }
+
+    fn initialize(&mut self, initial_state: Option<PersistedState>) {
+        self.restore_persisted(initial_state);
+        self.sync_tray();
+        if self.global_shortcuts.enabled {
+            self.start_global_shortcuts();
+        }
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -636,8 +644,21 @@ impl Pulse {
         self.global_shortcuts_state.can_configure_shortcuts
     }
 
-    pub(crate) fn configure_global_shortcuts(&self, parent_window: impl Into<String>) {
-        self.global_shortcuts.configure(parent_window.into());
+    pub(crate) fn export_window_for_shortcuts(
+        &self,
+        on_export: impl FnOnce(Option<Exported>) -> Message + 'static,
+    ) {
+        if self.preferences_open {
+            self.sender
+                .export_window_on(view::PREFERENCES_WINDOW, on_export);
+        } else if self.main_window_shown() {
+            self.sender.export_window(on_export);
+        } else if self.playlist_window_open() {
+            self.sender
+                .export_window_on(view::PLAYLIST_WINDOW, on_export);
+        } else {
+            self.sender.send(on_export(None));
+        }
     }
 
     pub(crate) fn retry_global_shortcuts(&mut self) {
@@ -647,7 +668,9 @@ impl Pulse {
             return;
         }
         self.global_shortcuts_state.retry_pending = true;
-        self.global_shortcuts.retry_bind();
+        if self.global_shortcuts.enabled {
+            self.export_window_for_shortcuts(Message::RetryGlobalShortcutsWithParent);
+        }
     }
 
     pub(crate) fn current_cover(&self) -> Option<&Arc<[u8]>> {
@@ -812,7 +835,6 @@ impl Pulse {
             }
             Message::Engine(event) => return self.apply_engine_event(event),
             Message::Mpris(cmd) => return self.apply_mpris_command(cmd),
-            Message::GlobalShortcuts(event) => return self.apply_global_shortcuts_event(event),
             Message::ShortcutRepeat { action, generation } => {
                 return self.step_shortcut_repeat(action, generation);
             }
@@ -826,17 +848,15 @@ impl Pulse {
 
     fn apply_control(&mut self, message: Message) -> bool {
         match message {
-            Message::ConfigureGlobalShortcuts => {
-                let cleared = std::mem::take(&mut self.global_shortcuts_state.still_declined);
-                self.configure_global_shortcuts(String::new());
-                return cleared;
-            }
-            Message::RetryGlobalShortcuts => {
-                self.retry_global_shortcuts();
-                return false;
-            }
-            Message::DismissGlobalShortcutsNotice => {
-                return std::mem::take(&mut self.global_shortcuts_state.still_declined);
+            Message::GlobalShortcuts(_)
+            | Message::GlobalShortcutsPortal(_)
+            | Message::GlobalShortcutsConfigureDone
+            | Message::ConfigureGlobalShortcutsWithParent(_)
+            | Message::RetryGlobalShortcutsWithParent(_)
+            | Message::ConfigureGlobalShortcuts
+            | Message::RetryGlobalShortcuts
+            | Message::DismissGlobalShortcutsNotice => {
+                return self.apply_global_shortcuts_control(message);
             }
             Message::TogglePlayPause => self.toggle_play_pause(),
             Message::Play => self.set_playing(true),
@@ -879,6 +899,42 @@ impl Pulse {
             other => return self.apply_queue_and_window(other),
         }
         true
+    }
+
+    fn apply_global_shortcuts_control(&mut self, message: Message) -> bool {
+        match message {
+            Message::GlobalShortcuts(event) => self.apply_global_shortcuts_event(event),
+            Message::GlobalShortcutsPortal(event) => {
+                self.apply_global_shortcuts_portal_event(event)
+            }
+            Message::GlobalShortcutsConfigureDone => {
+                self.global_shortcuts.configure_task = None;
+                false
+            }
+            Message::ConfigureGlobalShortcutsWithParent(exported) => {
+                self.configure_global_shortcuts_with_parent(exported);
+                false
+            }
+            Message::RetryGlobalShortcutsWithParent(exported) => {
+                self.retry_global_shortcuts_with_parent(exported);
+                false
+            }
+            Message::ConfigureGlobalShortcuts => {
+                let cleared = std::mem::take(&mut self.global_shortcuts_state.still_declined);
+                if self.global_shortcuts.enabled && self.can_configure_global_shortcuts() {
+                    self.export_window_for_shortcuts(Message::ConfigureGlobalShortcutsWithParent);
+                }
+                cleared
+            }
+            Message::RetryGlobalShortcuts => {
+                self.retry_global_shortcuts();
+                false
+            }
+            Message::DismissGlobalShortcutsNotice => {
+                std::mem::take(&mut self.global_shortcuts_state.still_declined)
+            }
+            _ => unreachable!("non-shortcut message routed to apply_global_shortcuts_control"),
+        }
     }
 
     fn apply_queue_and_window(&mut self, message: Message) -> bool {

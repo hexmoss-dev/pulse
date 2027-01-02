@@ -279,13 +279,16 @@ fn wide_standalone_places_transport_and_timeline_in_toolbar_without_overflow() {
     assert!(driver.shows("Done"));
     driver.press("Done");
 
-    // Window menu opens Preferences inside the standalone playlist window.
+    // Window menu opens Preferences as a standalone transient window.
     driver.press("Window Menu");
     driver.press("Preferences");
     assert!(driver.with(|p| p.preferences_open));
+    assert_eq!(driver.window_count(), 2);
     assert!(driver.shows("Keep in Background"));
+    driver.focus("Keep in Background");
     driver.shortcut("Escape");
     assert!(!driver.with(|p| p.preferences_open));
+    assert_eq!(driver.window_count(), 1);
 
     // Shrinking 1 px below breakpoint switches back to the narrow bottom pill.
     driver

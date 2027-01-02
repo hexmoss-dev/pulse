@@ -420,9 +420,9 @@ fn global_shortcuts_events_update_state_and_drive_playback() {
     });
     driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
 
-    // Version 2 enables ConfigureShortcuts.
+    // Configurable portals enable ConfigureShortcuts.
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
-        portal_version: 2,
+        can_configure: true,
         shortcuts: vec![BoundShortcut {
             action: ShortcutAction::Play,
             description: "Play".to_owned(),
@@ -462,16 +462,15 @@ fn global_shortcuts_events_update_state_and_drive_playback() {
     assert_eq!(driver.with(|p| p.status), PlaybackStatus::Stopped);
     assert!(!driver.with(|p| p.stop_after_current));
 
-    // Version 1 keeps status Ready while disabling ConfigureShortcuts.
-    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
-        portal_version: 1,
-        shortcuts: Vec::new(),
-    }));
+    // Unsupported ConfigureShortcuts keeps status Ready while hiding the configure button.
+    driver.send(Message::GlobalShortcuts(
+        GlobalShortcutsEvent::ConfigureUnsupported,
+    ));
     assert!(!driver.with(Pulse::can_configure_global_shortcuts));
 
-    // Declined enables ConfigureShortcuts on v2+ portals and disables it on v1.
+    // Declined enables ConfigureShortcuts when supported and hides it otherwise.
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert_eq!(
         driver.with(|p| p.global_shortcuts_state.status),
@@ -480,7 +479,7 @@ fn global_shortcuts_events_update_state_and_drive_playback() {
     assert!(driver.with(Pulse::can_configure_global_shortcuts));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 1,
+        can_configure: false,
     }));
     assert_eq!(
         driver.with(|p| p.global_shortcuts_state.status),
@@ -495,6 +494,56 @@ fn global_shortcuts_events_update_state_and_drive_playback() {
         GlobalShortcutsStatus::Unavailable
     );
     assert!(!driver.with(Pulse::can_configure_global_shortcuts));
+}
+
+#[test]
+fn global_shortcuts_portal_events_drive_playback_and_configure_keeps_retry_pending() {
+    use meridian_toolkit::global_shortcuts::{
+        BoundShortcut as ToolkitBoundShortcut, ShortcutEvent,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_wav(dir.path(), "1.wav", 1);
+    let b = write_wav(dir.path(), "2.wav", 1);
+
+    let mut driver = new_driver(dir.path());
+    driver.send(Message::OpenPaths {
+        paths: vec![a, b],
+        replace: true,
+    });
+    driver.run_until("tracks queued", |d| d.with(|p| p.queue.len() == 2));
+
+    driver.send(Message::GlobalShortcutsPortal(ShortcutEvent::Activated {
+        shortcut_id: "pause".to_owned(),
+        timestamp: 1,
+        activation_token: None,
+    }));
+    assert!(!driver.with(Pulse::is_playing));
+
+    driver.send(Message::GlobalShortcutsPortal(
+        ShortcutEvent::ShortcutsChanged(vec![ToolkitBoundShortcut::new("play", "", "Ctrl+Alt+P")]),
+    ));
+    assert_eq!(driver.with(|p| p.global_shortcuts_state.shortcuts.len()), 1);
+
+    driver.send(Message::GlobalShortcutsPortal(ShortcutEvent::Closed));
+    assert_eq!(
+        driver.with(|p| p.global_shortcuts_state.status),
+        GlobalShortcutsStatus::Unavailable
+    );
+
+    // Configuring while a retry bind is pending leaves retry_pending intact until bind finishes.
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
+        can_configure: true,
+    }));
+    driver.send(Message::RetryGlobalShortcuts);
+    assert!(driver.with(|p| p.global_shortcuts_state.retry_pending));
+    driver.send(Message::ConfigureGlobalShortcuts);
+    driver.send(Message::GlobalShortcutsConfigureDone);
+    assert!(driver.with(|p| p.global_shortcuts_state.retry_pending));
+    driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
+        can_configure: true,
+    }));
+    assert!(!driver.with(|p| p.global_shortcuts_state.retry_pending));
 }
 
 #[test]
@@ -638,14 +687,14 @@ fn declined_global_shortcuts_toast_only_on_manual_retry() {
     // Startup Declined produces no toast; manual retry with Preferences closed shows a toast.
     let mut driver = new_driver(dir.path());
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(driver.with(Pulse::can_configure_global_shortcuts));
     assert!(!driver.shows(STILL_DECLINED_TEXT));
 
     driver.send(Message::RetryGlobalShortcuts);
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(
         driver.shows(STILL_DECLINED_TEXT),
@@ -657,12 +706,12 @@ fn declined_global_shortcuts_toast_only_on_manual_retry() {
     // Unavailable clears a pending manual retry so a later Declined stays silent.
     let mut reset = new_driver(dir.path());
     reset.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     reset.send(Message::RetryGlobalShortcuts);
     reset.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Unavailable));
     reset.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(!reset.shows(STILL_DECLINED_TEXT));
 }
@@ -674,25 +723,25 @@ fn declined_preferences_shows_actions_notice_on_retry_and_recovers_on_ready() {
     driver.send(Message::SetPreferencesOpen(true));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(driver.shows("Configure Global Shortcuts"));
     assert!(driver.shows("Try Again"));
     assert!(!driver.shows(STILL_DECLINED_TEXT));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 1,
+        can_configure: false,
     }));
     assert!(!driver.with(Pulse::can_configure_global_shortcuts));
     assert!(!driver.shows("Configure Global Shortcuts"));
     assert!(driver.shows("Try Again"));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     driver.press("Try Again");
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(driver.shows(STILL_DECLINED_TEXT));
 
@@ -702,7 +751,7 @@ fn declined_preferences_shows_actions_notice_on_retry_and_recovers_on_ready() {
 
     driver.press("Try Again");
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(driver.shows(STILL_DECLINED_TEXT));
     driver.send(Message::SetPreferencesOpen(false));
@@ -712,7 +761,7 @@ fn declined_preferences_shows_actions_notice_on_retry_and_recovers_on_ready() {
     // Manual retry followed by Ready recovers cleanly and displays bound shortcuts.
     driver.press("Try Again");
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
-        portal_version: 2,
+        can_configure: true,
         shortcuts: vec![BoundShortcut {
             action: ShortcutAction::Play,
             description: "Play / Restart".to_owned(),

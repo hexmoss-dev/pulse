@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub(crate) const PLAYLIST_WINDOW: &str = "playlist";
+pub(crate) const PREFERENCES_WINDOW: &str = "preferences";
 const PLAYLIST_WINDOW_SIZE: (u32, u32) = (400, 600);
 const PLAYLIST_WINDOW_MIN_HEIGHT: u32 = 280;
 const UNDO_TOAST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -64,8 +65,6 @@ impl Pulse {
             confirm: (self.confirm_in_playlist_window || !self.main_window_shown())
                 .then(|| ui::confirm_dialog(self))
                 .flatten(),
-            preferences: (standalone && self.preferences_open)
-                .then(|| ui::preferences_dialog(self)),
             menu: menu_bar::quick_menu(),
             menu_bar: menu_bar::build(self),
             preferences_item: menu_bar::app_menu_preferences(),
@@ -109,7 +108,6 @@ struct PlaylistWindowState {
     pill_actions: Option<Vec<PillAction<Message>>>,
     undo_toast: Option<(u64, UndoToastKind)>,
     confirm: Option<View<Message>>,
-    preferences: Option<View<Message>>,
     menu: Vec<Vec<MenuItem<Message>>>,
     menu_bar: Vec<TopMenu<Message>>,
     preferences_item: MenuItem<Message>,
@@ -138,7 +136,11 @@ fn build_playlist_window_body(state: PlaylistWindowState, win_cx: &Context) -> B
         ui::PlaylistWindowMode::StandaloneNarrow
     };
     let top_inset = toolbar_height(win_cx.style().corner_scale);
-    let bottom_clearance = win_cx.bottom_clearance();
+    let bottom_clearance = if state.selecting {
+        Page::action_pill_clearance(win_cx)
+    } else {
+        win_cx.bottom_clearance()
+    };
     let content = ui::playlist_window_content(
         ui::PlaylistWindowView {
             list: state.list,
@@ -190,9 +192,6 @@ fn build_playlist_window_body(state: PlaylistWindowState, win_cx: &Context) -> B
     if let Some(notice) = undo_toast_view(state.undo_toast, win_cx.suspended()) {
         over.push(notice);
     }
-    if let Some(dialog) = state.preferences {
-        over.push(dialog);
-    }
     if let Some(dialog) = state.confirm {
         over.push(dialog);
     }
@@ -237,6 +236,9 @@ impl App for Pulse {
         if let Some(tray) = &self.tray {
             subs.push(tray.events().map(Message::Tray));
         }
+        if let Some(session) = self.global_shortcuts.session.borrow().as_ref() {
+            subs.push(session.events().map(Message::GlobalShortcutsPortal));
+        }
         subs
     }
 
@@ -253,9 +255,6 @@ impl App for Pulse {
             && let Some(notice) = undo_toast_view(self.undo_toast, cx.suspended())
         {
             over.push(notice);
-        }
-        if self.preferences_open {
-            over.push(ui::preferences_dialog(self));
         }
         if (!self.confirm_in_playlist_window || !self.playlist_window_open())
             && let Some(dialog) = ui::confirm_dialog(self)
@@ -285,11 +284,18 @@ impl App for Pulse {
     }
 
     fn windows(&self) -> Vec<ExtraWindow<Message>> {
+        let mut windows = Vec::new();
         if self.playlist_window_open() {
-            vec![self.playlist_window()]
-        } else {
-            Vec::new()
+            windows.push(self.playlist_window());
         }
+        if self.preferences_open {
+            let mut prefs = ui::preferences_dialog(self).into_extra_window(PREFERENCES_WINDOW);
+            if !self.main_window_shown() {
+                prefs = prefs.independent();
+            }
+            windows.push(prefs);
+        }
+        windows
     }
 }
 

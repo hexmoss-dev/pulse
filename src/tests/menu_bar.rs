@@ -312,11 +312,17 @@ fn modal_suppresses_activation_and_standalone_playlist_exports_menu_bar() {
     let prefs = find_item(&driver, &tr!("app-title"), &tr!("action-preferences"));
     assert!(driver.activate_global_menu_item(prefs.id));
     assert!(driver.with(|p| p.preferences_open));
-
-    let show_id = find_item(&driver, &view, &tr!("action-show-playlist")).id;
-    assert!(!driver.activate_global_menu_item(show_id));
+    assert_eq!(driver.window_count(), 2);
+    driver.focus("Keep in Background");
     driver.shortcut("Escape");
     assert!(!driver.with(|p| p.preferences_open));
+    assert_eq!(driver.window_count(), 1);
+
+    // An inline confirmation alert suppresses global menu activation on the main window.
+    driver.send(Message::ClearQueue);
+    let show_id = find_item(&driver, &view, &tr!("action-show-playlist")).id;
+    assert!(!driver.activate_global_menu_item(show_id));
+    driver.send(Message::DismissConfirm);
 
     let detach = find_item(&driver, &view, &tr!("action-detach-playlist"));
     assert!(driver.activate_global_menu_item(detach.id));

@@ -273,6 +273,7 @@ fn preferences_set_open_mode_keep_in_background_and_global_shortcuts() {
     driver.press("Window Menu");
     driver.press("Preferences");
     assert!(driver.with(|p| p.preferences_open));
+    assert_eq!(driver.window_count(), 2);
     assert!(driver.shows("Default Action"), "{:?}", driver.texts());
     assert!(
         driver.shows("Open files from other apps without bringing the window forward"),
@@ -296,14 +297,14 @@ fn preferences_set_open_mode_keep_in_background_and_global_shortcuts() {
     assert!(!driver.shows("Configure Global Shortcuts"));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
-        portal_version: 2,
+        can_configure: true,
         shortcuts: Vec::new(),
     }));
     assert!(driver.shows("Control playback with keys that work in every app."));
     driver.press("Configure Global Shortcuts");
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
-        portal_version: 1,
+        can_configure: false,
         shortcuts: Vec::new(),
     }));
     assert!(!driver.shows("Configure Global Shortcuts"));
@@ -311,13 +312,13 @@ fn preferences_set_open_mode_keep_in_background_and_global_shortcuts() {
     assert!(driver.shows("Keys for playback are set in system settings."));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 2,
+        can_configure: true,
     }));
     assert!(driver.shows("Configure Global Shortcuts"));
     assert!(driver.shows("Try Again"));
 
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Declined {
-        portal_version: 1,
+        can_configure: false,
     }));
     assert!(!driver.shows("Configure Global Shortcuts"));
     assert!(driver.shows("Try Again"));
@@ -327,8 +328,10 @@ fn preferences_set_open_mode_keep_in_background_and_global_shortcuts() {
     assert!(!driver.shows("Try Again"));
     assert!(driver.shows("Global shortcuts are not available on this system."));
 
+    driver.focus("Keep in Background");
     driver.shortcut("Escape");
     assert!(!driver.with(|p| p.preferences_open));
+    assert_eq!(driver.window_count(), 1);
     assert!(!driver.shows("Default Action"));
 }
 
@@ -863,7 +866,7 @@ fn preferences_displays_global_shortcut_bindings_and_updates_on_change() {
         })
         .collect();
     driver.send(Message::GlobalShortcuts(GlobalShortcutsEvent::Ready {
-        portal_version: 2,
+        can_configure: true,
         shortcuts: initial,
     }));
     assert!(driver.shows("Previous Track"), "{:?}", driver.texts());
