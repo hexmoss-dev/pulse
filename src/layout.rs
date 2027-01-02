@@ -463,6 +463,9 @@ impl Pulse {
             Message::SetPreferencesOpen(open) => {
                 let changed = self.preferences_open != open;
                 self.preferences_open = open;
+                if open && !changed {
+                    self.sender.raise_window(view::PREFERENCES_WINDOW);
+                }
                 if !open {
                     self.global_shortcuts_state.still_declined = false;
                 }

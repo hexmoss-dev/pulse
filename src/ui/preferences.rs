@@ -10,7 +10,7 @@ use crate::{
     tr,
 };
 
-pub fn preferences_dialog(pulse: &Pulse) -> View<Message> {
+pub fn preferences_dialog(pulse: &Pulse) -> SettingsDialog<Message> {
     let keep = pulse.config.keep_in_background;
     let chosen = match pulse.config.open_mode {
         OpenMode::Replace => 0,
@@ -48,7 +48,6 @@ pub fn preferences_dialog(pulse: &Pulse) -> View<Message> {
         tr!("preferences-general"),
         [opening, global_shortcuts_section(pulse)],
     )
-    .into()
 }
 
 fn global_shortcuts_section(pulse: &Pulse) -> Section<Message> {
