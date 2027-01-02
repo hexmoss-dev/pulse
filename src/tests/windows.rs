@@ -551,17 +551,15 @@ fn unmaximizing_after_showing_playlist_while_maximized_expands_from_compact_heig
     let compact = compact_height(&driver);
 
     let maximized = WindowState::default().maximized(true);
-    driver.send(Message::WindowChanged(
-        WindowGeometry::new(1262.0, 782.0).state(maximized),
-    ));
+    driver.set_window_state(maximized);
+    driver.resize(1262.0, 782.0);
     assert!(driver.with(|p| p.window_constrained));
 
     driver.shortcut("F8");
     assert!(driver.with(Pulse::playlist_docked));
 
-    driver.send(Message::WindowChanged(
-        WindowGeometry::new(360.0, compact).state(WindowState::default()),
-    ));
+    driver.resize(360.0, compact);
+    driver.set_window_state(WindowState::default());
     driver.settle();
     let (width, height) = driver.window_size().expect("main window open");
     assert!(
